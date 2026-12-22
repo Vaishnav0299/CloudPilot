@@ -7,3 +7,4 @@ export * from './billing.js';
 export * from './monitoring.js';
 export * from './security.js';
 export * from './dependency-report.js';
+export * from './iac.js';

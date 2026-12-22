@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "turbo run dev",
     "security:report": "pnpm --filter @cloudpilot/worker security:report",
+    "iac": "pnpm --filter @cloudpilot/worker iac",
     "security": "pnpm --filter @cloudpilot/worker security",
     "monitoring": "pnpm --filter @cloudpilot/worker monitoring",
     "billing": "pnpm --filter @cloudpilot/worker billing",

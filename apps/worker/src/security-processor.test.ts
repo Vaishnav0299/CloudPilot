@@ -18,6 +18,9 @@ import {
   type Database,
 } from '@cloudpilot/db';
 import { MockCloudProvider } from '@cloudpilot/providers-mock';
+import { ProviderRegistry } from '@cloudpilot/provider-core';
+import { cloudflareFixtureAdapter, CloudflareProviderAdapter } from '@cloudpilot/providers-cloudflare';
+import { cloudflareFixtureOrigin } from '@cloudpilot/shared';
 import type { AssessmentJob, SecurityScenario } from '@cloudpilot/shared';
 import { assessSecurity, scanSecurity } from './security-processor.js';
 
@@ -71,9 +74,133 @@ describe('security assessment processor', () => {
     };
     const issues = () => db.select().from(findings).where(eq(findings.workspaceId, workspaceId));
     const feed = () => db.select().from(events).where(eq(events.workspaceId, workspaceId));
-    return { enqueue, run, issues, feed, workspaceId, accountId };
+    return { enqueue, run, issues, feed, workspaceId, accountId, resourceId };
   }
   const read = async (job: AssessmentJob) => (await db.select().from(runs).where(eq(runs.id, job.runId)))[0]!;
+  it('dispatches bound zone fixtures and preserves previous evidence through denial, uncertainty and rotation', async () => {
+    const a = await fixture(),
+      { workspaceId, accountId, resourceId } = a;
+    const externalAccountId = 'a'.repeat(32),
+      zone = 'b'.repeat(32);
+    await db
+      .update(cloudAccounts)
+      .set({ providerId: 'cloudflare', externalAccountId })
+      .where(eq(cloudAccounts.id, accountId));
+    await db
+      .update(cloudResources)
+      .set({
+        providerId: 'cloudflare',
+        kind: 'dns_zone',
+        externalId: 'cf:' + externalAccountId + ':zone:' + zone,
+      })
+      .where(eq(cloudResources.id, resourceId));
+    let now = Date.now(),
+      mode = 'weak',
+      requests = 0;
+    const enqueue = async () => ({
+      workspaceId,
+      accountId,
+      runId: await managementTransaction(db, workspaceId, (tx) =>
+        requestSecurity(
+          tx,
+          workspaceId,
+          accountId,
+          'mixed',
+          'manual',
+          new Date((now += 6000)),
+          cloudflareFixtureOrigin,
+        ),
+      ),
+    });
+    const registry = new ProviderRegistry();
+    const fixtureSecurity = cloudflareFixtureAdapter(
+      {
+        workspaceId,
+        accountId,
+        externalAccountId,
+        credentialVersion: 1,
+        tokenType: 'account',
+        zones: [zone],
+      },
+      async (url) => {
+        requests++;
+        const id = new URL(url).pathname.split('/').at(-1)!;
+        const ok = (result: unknown, result_info?: unknown) =>
+          Response.json({ success: true, result, result_info });
+        if (id === 'verify') return ok({ id: 'test', status: 'active' });
+        if (id === externalAccountId) return ok({ id, name: 'Synthetic' });
+        if (id === 'zones')
+          return ok(
+            [{ id: zone, status: 'active', name: 'example.test', account: { id: externalAccountId } }],
+            { page: 1, total_pages: 1, total_count: 1 },
+          );
+        if (mode === 'deny')
+          return Response.json(
+            { success: false, errors: [{ code: 1, message: 'private-data' }] },
+            { status: 403 },
+          );
+        if (id === 'dnssec') {
+          if (mode === 'rotate')
+            await db
+              .update(cloudAccounts)
+              .set({ credentialVersion: 2 })
+              .where(eq(cloudAccounts.id, accountId));
+          return ok({ status: mode === 'pending' ? 'pending' : 'active' });
+        }
+        const fields: Record<string, unknown> = {
+          min_tls_version: '1.3',
+          ssl: mode === 'missing' ? null : 'strict',
+          always_use_https: mode === 'weak' ? 'off' : 'on',
+          security_header: { strict_transport_security: { enabled: true, max_age: 100 } },
+        };
+        return ok({ id, value: fields[id] });
+      },
+    );
+    registry.register(new CloudflareProviderAdapter({ fixtureSecurity }));
+    const run = async (next: string) => {
+      mode = next;
+      const job = await enqueue();
+      await assessSecurity(db, job, registry);
+      return read(job);
+    };
+    const job = await enqueue();
+    expect(Object.keys(job).sort()).toEqual(['accountId', 'runId', 'workspaceId']);
+    const other = await fixture();
+    await assessSecurity(db, { ...job, workspaceId: other.workspaceId }, registry);
+    expect(await other.issues()).toHaveLength(0);
+    expect(requests).toBe(0);
+    await assessSecurity(db, job, registry);
+    expect(await read(job)).toMatchObject({
+      state: 'succeeded',
+      provenance: { origin: cloudflareFixtureOrigin },
+    });
+    const before = await a.issues();
+    expect(before).toHaveLength(1);
+    expect(before[0]).toMatchObject({
+      ruleId: 'CF-HTTPS',
+      status: 'open',
+      episode: 1,
+      check: { simulated: true, provenance: { origin: cloudflareFixtureOrigin } },
+    });
+    expect((await run('deny')).reason).toBe('permission_denied');
+    expect((await run('missing')).state).toBe('partial');
+    expect((await run('pending')).state).toBe('partial');
+    expect(await a.issues()).toEqual(before);
+    await run('good');
+    expect((await a.issues())[0]?.status).toBe('resolved');
+    await run('weak');
+    expect(await a.issues()).toMatchObject([
+      { id: before[0]!.id, status: 'open', episode: 2, fingerprint: before[0]!.fingerprint },
+    ]);
+    const saved = await a.issues();
+    const rotated = await run('rotate');
+    expect(rotated.reason).toBe('scope_changed');
+    expect(await db.select().from(controls).where(eq(controls.runId, rotated.id))).toHaveLength(0);
+    expect(await a.issues()).toEqual(saved);
+    expect(JSON.stringify([await a.feed(), saved, rotated])).not.toMatch(
+      /never-export-secret|synthetic-cloudpilot|private-data/,
+    );
+  }, 15000);
   it('deduplicates queued requests and redeliveries; scopes jobs by workspace and account', async () => {
     const a = await fixture(),
       b = await fixture(),

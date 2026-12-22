@@ -19,11 +19,13 @@ export const securityKinds = [
   'database',
   'network',
   'identity',
+  'dns_zone',
   'unsupported',
 ] as const;
 export type SecurityKind = (typeof securityKinds)[number];
 export const controlStates = ['passed', 'failed', 'unknown', 'not_applicable', 'not_evaluated'] as const;
 export type ControlState = (typeof controlStates)[number];
+export const cloudflareRuleIds = ['CF-TLS', 'CF-SSL', 'CF-HTTPS', 'CF-HSTS', 'CF-DNSSEC'] as const;
 export const securityPolicy = z
   .object({
     restrictPublic: z.boolean(),
@@ -33,6 +35,7 @@ export const securityPolicy = z
     requireEnvironment: z.boolean(),
     expiryDays: z.number().int().min(1).max(90),
     threshold: z.enum(severities),
+    cloudflareSeverity: z.record(z.enum(cloudflareRuleIds), z.enum(severities)).optional(),
   })
   .strict();
 export type SecurityPolicy = z.infer<typeof securityPolicy>;
@@ -53,6 +56,37 @@ export const securityWeights: Record<Severity, number> = {
   informational: 1,
 };
 export type SecurityEvidence = { field: string; value: boolean | number | null; expected: boolean | number };
+export const securityOrigin = z.discriminatedUnion('providerId', [
+  z
+    .object({
+      providerId: z.literal('mock'),
+      mode: z.literal('simulated'),
+      catalogVersion: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      providerId: z.literal('cloudflare'),
+      mode: z.enum(['fixture', 'live']),
+      catalogVersion: z.number().int().positive(),
+    })
+    .strict(),
+]);
+export type SecurityOrigin = z.infer<typeof securityOrigin>;
+export const mockOrigin = { providerId: 'mock', mode: 'simulated', catalogVersion: 1 } as const;
+export const cloudflareFixtureOrigin = {
+  providerId: 'cloudflare',
+  mode: 'fixture',
+  catalogVersion: 1,
+} as const;
+export const securityProvenance = z
+  .object({
+    origin: securityOrigin,
+    credentialVersion: z.number().int().positive(),
+    scopeId: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
+export type SecurityProvenance = z.infer<typeof securityProvenance>;
 export interface SecurityCheck {
   ruleId: string;
   version: number;
@@ -64,7 +98,10 @@ export interface SecurityCheck {
   guidance: string;
   control: string;
   manual: boolean;
-  simulated: true;
+  simulated: boolean;
+  provenance?: SecurityProvenance;
+  limitation?: string;
+  reason?: 'denied' | 'unavailable' | 'unsupported' | 'plan' | 'malformed' | 'rate_limited';
 }
 export function posture(checks: Pick<SecurityCheck, 'state' | 'severity'>[], complete: boolean) {
   const counts = { passed: 0, failed: 0, unknown: 0, not_applicable: 0, not_evaluated: 0 };
@@ -139,6 +176,8 @@ export interface SecurityAsset {
   externalId: string;
 }
 export interface AssessmentScope {
+  provenance?: SecurityProvenance;
+  externalAccountId?: string;
   workspaceId: string;
   accountId: string;
   assets: SecurityAsset[];

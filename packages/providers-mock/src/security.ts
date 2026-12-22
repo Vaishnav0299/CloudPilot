@@ -1,7 +1,8 @@
 import type { SecurityAdapter, AssessmentResult, SecurityConfiguration } from '@cloudpilot/provider-core';
-import type { SecurityIdentity } from '@cloudpilot/shared';
-export const mockSecurity: SecurityAdapter = {
+import { mockOrigin, type SecurityIdentity } from '@cloudpilot/shared';
+export const mockSecurity = {
   capabilities: {
+    ...mockOrigin,
     readOnly: true,
     simulated: true,
     identity: true,
@@ -13,6 +14,7 @@ export const mockSecurity: SecurityAdapter = {
     const unknown = scenario === 'missing',
       good = scenario === 'compliant' || scenario === 'partial';
     const results = assets.map(({ id, kind, externalId }): AssessmentResult => {
+      if (kind === 'dns_zone') throw Error('Unsupported mock scope');
       const supported = kind !== 'unsupported';
       const ok = good || externalId.endsWith('-vm-worker-01');
       const discovery = !supported
@@ -75,6 +77,6 @@ export const mockSecurity: SecurityAdapter = {
                 expiresDays: 7,
               },
             ];
-    return { simulated: true, assets: results, identities };
+    return { ...mockOrigin, simulated: true as const, assets: results, identities };
   },
-};
+} satisfies SecurityAdapter;

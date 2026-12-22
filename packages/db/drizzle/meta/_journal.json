@@ -43,6 +43,20 @@
       "when": 1797229626188,
       "tag": "0005_security_foundation",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797251845324,
+      "tag": "0006_assessment_provenance",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797932000000,
+      "tag": "0007_iac_foundation",
+      "breakpoints": true
     }
   ]
 }

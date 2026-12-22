@@ -30,3 +30,7 @@ The worker evaluates only relevant kinds. Disabled requirements and mismatched k
 Weights are critical 10, high 7, medium 4, low 2 and informational 1. The score is the integer floor of 100 times the weight of passed checks divided by the total weight of passes and failures. Coverage is the integer floor of 100 times evaluated checks divided by applicable checks. Applicable includes unknown and unevaluated checks. Not-applicable checks are excluded. Exceptions, acknowledgements and false-positive labels never turn failures into passes.
 
 There is no score for missing evidence below 80% coverage, no evaluated weight, a failed or partial run, stale results, changed policy or credential revision, a disconnected account, an incomplete inventory sync, or a mismatch between the inventory, active rule versions and recorded controls. Results become stale after 24 hours. A 100 score describes the eligible subset only. Always inspect coverage and manual review requirements.
+
+## Provider boundaries
+
+The 18 existing rules belong to Mock Cloud. Five separate [zone rules](PROVIDER_RULE_CATALOG.md) run only against Cloudflare fixtures. A pending DNSSEC state or missing setting leaves the assessment incomplete. A passing result from that run cannot close a previous finding. The [provenance checks](ASSESSMENT_PROVENANCE.md) keep fixture evidence out of current scores.

@@ -2,6 +2,8 @@
 
 CloudPilot is a self-hosted console for cloud inventory, simulated resource management, mock billing, monitoring and simulated security reviews. Each workspace owns its cloud accounts. A background worker discovers resources through each connection. Mock Cloud runs locally. Cloudflare requires hardened OpenBao.
 
+See the [Phase 6.2 checklist](docs/PHASE_6_2_CHECKLIST.md), [verification results](docs/testing/PHASE_6_2_REPORT.md) and [operator acceptance plan](docs/security/RELEASE_ACCEPTANCE.md) before considering a release. Local checks, reviewed PR checks and production approval are separate decisions. The five Cloudflare zone checks run only in transport fixtures. Cloudflare inventory remains read-only and live acceptance is pending.
+
 ## Start a fresh local workspace
 
 Use Node.js 22 or later, pnpm 10.0.0 and Docker Compose. Keep an existing `.env` intact. Use the following commands only with clean, disposable local services. For the existing hosted installation, [review the migration incident](docs/testing/PHASE_6_REPORT.md#hosted-migration-incident) before any deployment. The [setup guide](docs/SETUP.md) covers both local modes.
@@ -16,7 +18,9 @@ docker compose up -d --wait
 if ($LASTEXITCODE) { throw 'Core services unavailable' }
 pnpm build
 if ($LASTEXITCODE) { throw 'Build failed' }
-pnpm db:migrate
+$env:DATABASE_URL = 'postgresql://cloudpilot:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot'
+$env:DIRECT_DATABASE_URL = $env:DATABASE_URL
+pnpm --filter @cloudpilot/db db:migrate --target=local
 if ($LASTEXITCODE) { throw 'Migration failed' }
 pnpm dev
 ```
@@ -45,7 +49,7 @@ The seven monitoring views use workspace data stored in PostgreSQL. The optional
 
 ## Try Security and Compliance
 
-Use [the security setup guide](docs/SETUP.md#security-assessments) on a local database migrated through `0005`. Start the console, inventory process and `pnpm security`. Connect and sync Mock Cloud. In **Security Overview**, select a connected account and run the mixed fixture. Open **Security Findings** to review evidence and **Compliance Controls** to inspect coverage. A successful assessment can still have failed checks. In **Security Assessment History**, choose **View controls** to inspect a prior run. Changing inventory or rule versions requires reassessment before the overview can display a current score.
+Use [the security setup guide](docs/SETUP.md#security-assessments) on a local database migrated through `0006`. Start the console, inventory process and `pnpm security`. Connect and sync Mock Cloud. In **Security Overview**, select a connected account and run the mixed fixture. Open **Security Findings** to review evidence and **Compliance Controls** to inspect coverage. A successful assessment can still have failed checks. In **Security Assessment History**, choose **View controls** to inspect a prior run. Changing inventory or rule versions requires reassessment before the overview can display a current score.
 
 Only the simulator is enabled. The security worker has no OpenBao role, external provider client or execution permission. The optional `pnpm security:report` command normalizes a local dependency report. Read the [incident and verification report](docs/testing/PHASE_6_REPORT.md) before planning any deployment.
 

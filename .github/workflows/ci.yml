@@ -46,13 +46,15 @@ jobs:
       postgres:
         image: postgres:17-alpine
         env:
-          POSTGRES_USER: cloudpilot
+          POSTGRES_USER: cloudpilot_test
           POSTGRES_PASSWORD: cloudpilot_dev_password
-          POSTGRES_DB: cloudpilot
+          POSTGRES_DB: cloudpilot_test
         ports:
           - '127.0.0.1:5433:5432'
         options: >-
-          --health-cmd="pg_isready -U cloudpilot -d cloudpilot"
+          --label cloudpilot.test-id=ci-${{ github.run_id }}-${{ github.run_attempt }}
+          --label cloudpilot.project=cloudpilot-test-ci
+          --health-cmd="pg_isready -U cloudpilot_test -d cloudpilot_test"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -68,7 +70,8 @@ jobs:
           --health-retries=10
 
     env:
-      DATABASE_URL: postgresql://cloudpilot:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot
+      DATABASE_URL: postgresql://cloudpilot_test:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot_test
+      DIRECT_DATABASE_URL: postgresql://cloudpilot_test:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot_test
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: '6379'
       CLOUDPILOT_USE_APPROLE: 'true'
@@ -114,7 +117,10 @@ jobs:
           node infra/openbao/scripts/verify-hardening.mjs
 
       - name: Apply PostgreSQL migrations
-        run: pnpm --filter @cloudpilot/db db:migrate
+        env:
+          CLOUDPILOT_TEST_CONTAINER: ${{ job.services.postgres.id }}
+          CLOUDPILOT_TEST_PROJECT: cloudpilot-test-ci
+        run: pnpm --filter @cloudpilot/db db:migrate --target=test
 
       - name: Run Playwright E2E suite
         run: |

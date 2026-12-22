@@ -80,6 +80,11 @@ export class ProviderRegistry {
   private readonly adapters = new Map<ProviderId, CloudProviderAdapter>();
 
   register(adapter: CloudProviderAdapter): void {
+    const security = adapter.security?.capabilities;
+    if (security && (security.providerId !== adapter.providerId || !security.readOnly ||
+        security.simulated !== (security.mode !== 'live'))) {
+      throw Error('Invalid provider security declaration');
+    }
     if (this.adapters.has(adapter.providerId)) {
       throw new AppError({
         code: 'CONFLICT',

@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   securityKinds,
+  mockOrigin,
+  cloudflareFixtureOrigin,
+  securityProvenance,
+  type SecurityOrigin,
   securityPolicy,
   type SecurityKind,
   type SecurityAsset,
@@ -9,7 +13,6 @@ import {
   type Severity,
   type SecurityCheck,
   type SecurityPolicy,
-  type SecurityIdentity,
   type SecurityProposal,
 } from '@cloudpilot/shared';
 
@@ -42,7 +45,7 @@ export type SecurityConfiguration = z.infer<typeof configuration>;
 export const configurationResult = z
   .object({
     id: z.string().min(1).max(128),
-    kind: z.enum(securityKinds),
+    kind: z.enum(securityKinds).refine((kind) => kind !== 'dns_zone'),
     discovery: z.enum(['complete', 'denied', 'unsupported', 'partial']),
     fields: configuration,
   })
@@ -60,25 +63,89 @@ export const identitySchema = z
     expiresDays: remainingDays.nullable(),
   })
   .strict();
-export const securityReport = z
+export const mockSecurityReport = z
   .object({
     assets: z.array(configurationResult).max(101),
     identities: z.array(identitySchema).max(10),
     simulated: z.literal(true),
+    providerId: z.literal(mockOrigin.providerId),
+    mode: z.literal(mockOrigin.mode),
+    catalogVersion: z.literal(mockOrigin.catalogVersion),
   })
   .strict();
-export interface SecurityCapabilities {
-  simulated: true;
+const issue = z.enum(['denied', 'unavailable', 'unsupported', 'plan', 'malformed', 'rate_limited']);
+export const zoneFields = [
+  'min_tls_version',
+  'ssl',
+  'always_use_https',
+  'security_header',
+  'dnssec',
+] as const;
+export type ZoneField = (typeof zoneFields)[number];
+export const zoneResult = z
+  .object({
+    id: z.string().min(1).max(128),
+    kind: z.literal('dns_zone'),
+    discovery: z.enum(['complete', 'partial', 'denied', 'unsupported']),
+    fields: z
+      .object({
+        min_tls_version: z.enum(['1.0', '1.1', '1.2', '1.3']).optional(),
+        ssl: z.enum(['off', 'flexible', 'full', 'strict', 'origin_pull']).optional(),
+        always_use_https: z.enum(['on', 'off']).optional(),
+        security_header: z.boolean().optional(),
+        dnssec: z.enum(['active', 'pending', 'disabled', 'pending-disabled', 'error']).optional(),
+      })
+      .strict(),
+    issues: z.record(z.enum(zoneFields), issue),
+  })
+  .strict()
+  .superRefine((row, ctx) => {
+    const keys = Object.keys(row.issues) as ZoneField[];
+    const incomplete =
+      zoneFields.some((k) => row.fields[k] === undefined) ||
+      !['active', 'disabled'].includes(row.fields.dnssec ?? '');
+    if (
+      keys.some((k) => row.fields[k] !== undefined) ||
+      (row.discovery === 'complete') === incomplete ||
+      (['denied', 'unsupported'].includes(row.discovery) &&
+        !zoneFields.every((k) => row.issues[k] === row.discovery))
+    )
+      ctx.addIssue({ code: 'custom', message: 'Inconsistent discovery scope' });
+  });
+export type ZoneResult = z.infer<typeof zoneResult>;
+const cloudflareReport = z
+  .object({
+    providerId: z.literal('cloudflare'),
+    catalogVersion: z.literal(cloudflareFixtureOrigin.catalogVersion),
+    assets: z.array(zoneResult).min(1).max(4),
+    identities: z.tuple([]),
+    provenance: securityProvenance,
+  })
+  .strict();
+export const securityReport = z
+  .discriminatedUnion('mode', [
+    mockSecurityReport,
+    cloudflareReport.extend({ mode: z.literal('fixture'), simulated: z.literal(true) }),
+    cloudflareReport.extend({ mode: z.literal('live'), simulated: z.literal(false) }),
+  ])
+  .superRefine((report, ctx) => {
+    if (
+      report.providerId === 'cloudflare' &&
+      (report.provenance.origin.providerId !== report.providerId ||
+        report.provenance.origin.mode !== report.mode ||
+        report.provenance.origin.catalogVersion !== report.catalogVersion)
+    )
+      ctx.addIssue({ code: 'custom', message: 'Provenance mismatch' });
+  });
+export type SecurityCapabilities = SecurityOrigin & {
   readOnly: true;
+  simulated: boolean;
   kinds: SecurityKind[];
   identity: boolean;
-}
+};
 export interface SecurityAdapter {
   capabilities: SecurityCapabilities;
-  assess(
-    scope: AssessmentScope,
-    signal: AbortSignal,
-  ): Promise<{ assets: AssessmentResult[]; identities: SecurityIdentity[]; simulated: true }>;
+  assess(scope: AssessmentScope, signal: AbortSignal): Promise<z.infer<typeof securityReport>>;
 }
 export interface SecurityFinding extends SecurityCheck {
   fingerprint: string;
@@ -96,7 +163,7 @@ export interface SecurityRule {
   id: string;
   version: number;
   provider: 'mock';
-  kinds: SecurityKind[];
+  kinds: AssessmentResult['kind'][];
   title: string;
   description: string;
   field: keyof SecurityConfiguration;
@@ -113,7 +180,7 @@ const c = 'compute_instance',
   i = 'identity';
 function rule(
   id: string,
-  kinds: SecurityKind[],
+  kinds: AssessmentResult['kind'][],
   title: string,
   field: keyof SecurityConfiguration,
   severity: Severity,
@@ -322,6 +389,7 @@ export function coversSecurityScope(
   if (!assets?.length) return false;
   const expected = new Set<string>();
   for (const asset of assets) {
+    if (asset.kind === 'dns_zone') return false;
     const id = asset.kind === 'identity' ? null : asset.id;
     for (const rule of securityRules) {
       if (rule.kinds.includes(asset.kind))
@@ -338,10 +406,21 @@ export function fingerprint(
   workspaceId: string,
   accountId: string,
   resourceId: string | null,
-  rule: Pick<SecurityCheck, 'ruleId' | 'version'>,
+  rule: Pick<SecurityCheck, 'ruleId' | 'version' | 'provenance'>,
 ) {
   return createHash('sha256')
-    .update(JSON.stringify([workspaceId, accountId, resourceId, rule.ruleId, rule.version]))
+    .update(
+      JSON.stringify([
+        workspaceId,
+        accountId,
+        resourceId,
+        rule.ruleId,
+        rule.version,
+        ...(rule.provenance?.origin.providerId === 'cloudflare'
+          ? [rule.provenance.scopeId, rule.provenance.origin.mode]
+          : []),
+      ]),
+    )
     .digest('hex');
 }
 export function remediation(

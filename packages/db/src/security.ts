@@ -1,9 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { and, asc, desc, eq, inArray, isNull, lt, ne } from 'drizzle-orm';
 import {
   AppError,
   defaultSecurityPolicy,
   securityKinds,
+  mockOrigin,
+  securityProvenance,
+  type SecurityOrigin,
   type SecurityAsset,
   type SecurityScenario,
 } from '@cloudpilot/shared';
@@ -43,10 +46,24 @@ export function inventoryComplete(
 }
 
 // The worker and the overview must agree on the entire scope, including unsupported resources.
+export function runProvenance(
+  workspaceId: string,
+  accountId: string,
+  externalId: string,
+  credentialVersion: number,
+  origin: SecurityOrigin,
+) {
+  const scopeId = createHash('sha256')
+    .update(JSON.stringify([workspaceId, accountId, origin.providerId, origin.mode, externalId]))
+    .digest('hex');
+  return securityProvenance.parse({ origin, credentialVersion, scopeId });
+}
+
 export async function securityInventory(
   db: Database | Transaction,
   workspaceId: string,
   accountId: string,
+  provider: SecurityOrigin['providerId'] = 'mock',
 ): Promise<SecurityAsset[] | undefined> {
   const rows = await db
     .select({ id: cloudResources.id, externalId: cloudResources.externalId, kind: cloudResources.kind })
@@ -55,7 +72,8 @@ export async function securityInventory(
       and(
         eq(cloudResources.workspaceId, workspaceId),
         eq(cloudResources.cloudAccountId, accountId),
-        eq(cloudResources.providerId, 'mock'),
+        eq(cloudResources.providerId, provider),
+        provider === 'cloudflare' ? eq(cloudResources.kind, 'dns_zone') : undefined,
         isNull(cloudResources.deletedAt),
         ne(cloudResources.status, 'deleted_upstream'),
       ),
@@ -65,8 +83,14 @@ export async function securityInventory(
   if (!rows.length || rows.length > 100) return;
   const assets: SecurityAsset[] = rows.map((row) => ({
     ...row,
-    kind: securityKinds.find((kind) => kind !== 'identity' && kind === row.kind) ?? 'unsupported',
+    // Mock DNS remains unsupported so historical mock coverage and rule assignments stay stable.
+    kind:
+      securityKinds.find(
+        (kind) =>
+          kind !== 'identity' && (kind !== 'dns_zone' || provider === 'cloudflare') && kind === row.kind,
+      ) ?? 'unsupported',
   }));
+  if (provider === 'cloudflare') return assets;
   assets.push({ id: 'identity', kind: 'identity', externalId: 'identity' });
   return assets;
 }
@@ -90,10 +114,12 @@ export async function requestSecurity(
   scenario: SecurityScenario,
   trigger: 'manual' | 'scheduled',
   now = new Date(),
+  origin: SecurityOrigin = mockOrigin,
 ) {
   const [account] = await tx
     .select({
       provider: cloudAccounts.providerId,
+      external: cloudAccounts.externalAccountId,
       status: cloudAccounts.status,
       revision: cloudAccounts.credentialVersion,
     })
@@ -101,7 +127,12 @@ export async function requestSecurity(
     .where(securityAccount(workspaceId, accountId))
     .for('update');
   if (!account) return refuse('Account unavailable', 404);
-  if (account.provider !== 'mock') return refuse('Security assessment unsupported', 400);
+  if (
+    account.provider !== origin.providerId ||
+    origin.mode === 'live' ||
+    (origin.providerId === 'cloudflare' && (trigger !== 'manual' || process.env.VITEST !== 'true'))
+  )
+    return refuse('Security assessment unsupported', 400);
   if (account.status !== 'connected') return refuse('Account unavailable');
   const [active] = await tx
     .select()
@@ -139,6 +170,7 @@ export async function requestSecurity(
     scenario,
     trigger,
     revision: account.revision,
+    provenance: runProvenance(workspaceId, accountId, account.external, account.revision, origin),
     policyVersion: policy.version,
   });
   return id;

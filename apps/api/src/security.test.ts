@@ -16,7 +16,7 @@ import {
   type Database,
 } from '@cloudpilot/db';
 import { createTestDatabase } from '@cloudpilot/db/testing';
-import { defaultSecurityPolicy } from '@cloudpilot/shared';
+import { cloudflareFixtureOrigin, defaultSecurityPolicy } from '@cloudpilot/shared';
 import { ProviderRegistry, evaluateControl, securityRules } from '@cloudpilot/provider-core';
 import { MockCloudProvider } from '@cloudpilot/providers-mock';
 import { InMemorySecretStore } from '@cloudpilot/secrets';
@@ -267,6 +267,36 @@ describe('security scope', () => {
     expect((await call(path('notifications/' + notice + '/read'), {})).status).toBe(404);
     expect(await (await call(path('findings'))).text()).not.toMatch(/test-private|secretRef|openbao:/);
   });
+  it('exposes fixture-only availability without issuing assessments or schedules on a Cloudflare account', async () => {
+    const accountId = randomUUID();
+    await db.insert(cloudAccounts).values({
+      workspaceId: ws,
+      id: accountId,
+      providerId: 'cloudflare',
+      externalAccountId: 'a'.repeat(32),
+      displayName: 'Test zone',
+      secretRef: 'hidden',
+      capabilities: await new MockCloudProvider().detectCapabilities(),
+    });
+    expect(await (await call(path('capabilities'))).json()).toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          id: accountId,
+          supported: false,
+          assessmentSupport: 'fixture_only',
+          catalogVersion: 1,
+        }),
+      ]),
+    });
+    expect((await call(path('assessments'), { accountId })).status).toBe(400);
+    expect((await call(path('schedule'), { accountId, hours: 24 })).status).toBe(400);
+    expect(await (await call(path('overview?accountId=' + accountId))).json()).toMatchObject({
+      supported: false,
+      latest: null,
+      summary: { score: null },
+    });
+    expect(await db.select().from(securityRuns).where(eq(securityRuns.accountId, accountId))).toHaveLength(0);
+  });
   it('withholds the current score after scope drift but retains tenant-scoped historical coverage', async () => {
     const accountId = randomUUID();
     const resource = randomUUID();
@@ -342,6 +372,22 @@ describe('security scope', () => {
         })),
     );
     await db.insert(securityControls).values(rows);
+    expect(await overview()).toMatchObject({ stale: false, summary: { score: 100 } });
+    const first = rows[0]!;
+    await db
+      .update(securityControls)
+      .set({
+        check: {
+          ...first.check,
+          provenance: { origin: cloudflareFixtureOrigin, scopeId: '0'.repeat(64), credentialVersion: 1 },
+        },
+      })
+      .where(eq(securityControls.fingerprint, first.fingerprint));
+    expect(await overview()).toMatchObject({ stale: true, summary: { score: null } });
+    await db
+      .update(securityControls)
+      .set({ check: first.check })
+      .where(eq(securityControls.fingerprint, first.fingerprint));
     expect(await overview()).toMatchObject({ stale: false, summary: { score: 100 } });
     await db
       .update(cloudAccounts)

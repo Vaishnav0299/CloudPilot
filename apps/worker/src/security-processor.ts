@@ -13,6 +13,7 @@ import {
   securityExceptions as exceptions,
   cloudAccounts as accounts,
   securityInventory,
+  runProvenance,
   inventoryComplete,
   securityAccount,
   securityFinding,
@@ -29,6 +30,9 @@ import {
 } from '@cloudpilot/db';
 import {
   assessmentJob,
+  mockOrigin,
+  securityProvenance,
+  type SecurityProvenance,
   securityWeights,
   type SecurityAsset,
   type SecurityCheck,
@@ -37,11 +41,14 @@ import {
 } from '@cloudpilot/shared';
 import {
   evaluateControl,
+  ProviderRegistry,
   fingerprint,
   securityReport,
   securityRules,
   type SecurityAdapter,
 } from '@cloudpilot/provider-core';
+
+import { cloudflareRules, evaluateZone } from '@cloudpilot/providers-cloudflare';
 
 const key = (r: Assessment) => assessmentKey(r.workspaceId, r.accountId, r.id);
 async function fail(tx: Transaction, r: Assessment, reason: string) {
@@ -147,16 +154,33 @@ async function snapshot(tx: Transaction, r: Assessment) {
   const policy = await currentPolicy(tx, r.workspaceId);
   if (
     !account ||
-    account.provider !== 'mock' ||
+    (account.provider !== 'mock' && account.provider !== 'cloudflare') ||
     account.status !== 'connected' ||
     !inventoryComplete(account) ||
     account.revision !== r.revision ||
     policy.version !== r.policyVersion
   )
     return;
-  const assets = await securityInventory(tx, r.workspaceId, r.accountId);
+  const pinned = securityProvenance.safeParse(
+    r.provenance ??
+      (account.provider === 'mock'
+        ? runProvenance(r.workspaceId, r.accountId, account.external, r.revision, mockOrigin)
+        : null),
+  );
+  if (!pinned.success) return;
+  const provenance = pinned.data,
+    origin = provenance.origin;
+  if (
+    origin.providerId !== account.provider ||
+    origin.mode === 'live' ||
+    provenance.credentialVersion !== r.revision ||
+    provenance.scopeId !==
+      runProvenance(r.workspaceId, r.accountId, account.external, r.revision, origin).scopeId
+  )
+    return;
+  const assets = await securityInventory(tx, r.workspaceId, r.accountId, account.provider);
   if (!assets) return;
-  return { external: account.external, assets, policy: policy.policy };
+  return { external: account.external, assets, policy: policy.policy, provenance };
 }
 async function record(
   tx: Transaction,
@@ -247,8 +271,16 @@ async function record(
     await tx.update(findings).set({ evaluatedAt: now }).where(securityFinding(workspaceId, last.id));
   }
 }
-async function bounded(adapter: SecurityAdapter, r: Assessment, assets: SecurityAsset[], timeout: number) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
+async function bounded(
+  adapter: SecurityAdapter,
+  r: Assessment,
+  assets: SecurityAsset[],
+  timeout: number,
+  provenance: SecurityProvenance,
+  externalAccountId: string,
+) {
+  const attempts = provenance.origin.providerId === 'mock' ? 3 : 1;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -258,6 +290,8 @@ async function bounded(adapter: SecurityAdapter, r: Assessment, assets: Security
             workspaceId: r.workspaceId,
             accountId: r.accountId,
             assets: structuredClone(assets),
+            provenance: structuredClone(provenance),
+            externalAccountId,
             scenario: r.scenario,
           },
           controller.signal,
@@ -271,20 +305,31 @@ async function bounded(adapter: SecurityAdapter, r: Assessment, assets: Security
       ]);
       const result = securityReport.parse(raw);
       if (
+        result.providerId !== provenance.origin.providerId ||
+        result.mode !== provenance.origin.mode ||
+        result.catalogVersion !== provenance.origin.catalogVersion ||
+        (result.providerId === 'cloudflare' &&
+          (result.provenance.scopeId !== provenance.scopeId ||
+            result.provenance.credentialVersion !== provenance.credentialVersion)) ||
         result.assets.length !== assets.length ||
         assets.some((a, index) => a.id !== result.assets[index]?.id || a.kind !== result.assets[index]?.kind)
       )
         throw Error('Scope mismatch');
       return result;
     } catch {
-      if (attempt === 3) return;
+      if (attempt === attempts) return;
       await new Promise((done) => setTimeout(done, attempt * 100));
     } finally {
       clearTimeout(timer);
     }
   }
 }
-export async function assessSecurity(db: Database, raw: unknown, adapter: SecurityAdapter, timeout = 4000) {
+export async function assessSecurity(
+  db: Database,
+  raw: unknown,
+  dispatch: SecurityAdapter | ProviderRegistry,
+  timeout = 4000,
+) {
   const { workspaceId, accountId, runId } = assessmentJob.parse(raw);
   const scope = assessmentKey(workspaceId, accountId, runId),
     claim = randomUUID();
@@ -298,17 +343,34 @@ export async function assessSecurity(db: Database, raw: unknown, adapter: Securi
       .limit(1);
     if (busy.length) return;
     const snap = await snapshot(tx, r);
-    if (!snap || !adapter.capabilities.readOnly || !adapter.capabilities.simulated)
+    if (!snap) return fail(tx, r, 'scope_unavailable');
+    const { providerId, mode, catalogVersion } = snap.provenance.origin;
+    const adapter =
+      dispatch instanceof ProviderRegistry
+        ? dispatch.has(providerId)
+          ? dispatch.get(providerId).security
+          : undefined
+        : dispatch;
+    if (
+      !adapter ||
+      !adapter.capabilities.readOnly ||
+      !adapter.capabilities.simulated ||
+      adapter.capabilities.providerId !== providerId ||
+      adapter.capabilities.mode !== mode ||
+      adapter.capabilities.catalogVersion !== catalogVersion ||
+      (providerId === 'cloudflare' &&
+        (process.env.VITEST !== 'true' || !(dispatch instanceof ProviderRegistry)))
+    )
       return fail(tx, r, 'scope_unavailable');
     await tx
       .update(runs)
       .set({ state: 'running', attempts: r.attempts + 1, heartbeat: new Date(), claim })
       .where(scope);
-    return { r, snap };
+    return { r, snap, adapter };
   });
   if (!start) return;
-  const { r, snap } = start;
-  const result = await bounded(adapter, r, snap.assets, timeout);
+  const { r, snap, adapter } = start;
+  const result = await bounded(adapter, r, snap.assets, timeout, snap.provenance, snap.external);
   await managementTransaction(db, workspaceId, async (tx) => {
     const [current] = await tx.select().from(runs).where(scope);
     if (current?.state !== 'running' || current.claim !== claim) return;
@@ -322,21 +384,20 @@ export async function assessSecurity(db: Database, raw: unknown, adapter: Securi
         (a.discovery === 'unsupported' && a.kind !== 'unsupported'),
     );
     const now = new Date();
+    const rules = result.providerId === 'mock' ? securityRules : cloudflareRules;
     await tx
       .insert(catalog)
-      .values(securityRules.map(({ id, version, title, control }) => ({ id, version, title, control })))
+      .values(rules.map(({ id, version, title, control }) => ({ id, version, title, control })))
       .onConflictDoNothing();
     for (const [index, asset] of snap.assets.entries()) {
-      for (const rule of securityRules.filter((x) => x.kinds.includes(asset.kind))) {
-        await record(
-          tx,
-          r,
-          asset,
-          evaluateControl(rule, result.assets[index]!, snap.policy),
-          !partial,
-          snap.policy,
-          now,
-        );
+      const checks =
+        result.providerId === 'mock'
+          ? securityRules
+              .filter((rule) => rule.kinds.some((kind) => kind === asset.kind))
+              .map((rule) => evaluateControl(rule, result.assets[index]!, snap.policy))
+          : cloudflareRules.map((rule) => evaluateZone(rule, result.assets[index]!, snap.policy));
+      for (const check of checks) {
+        await record(tx, r, asset, { ...check, provenance: snap.provenance }, !partial, snap.policy, now);
       }
     }
     if (denied) return fail(tx, r, 'permission_denied');
@@ -344,9 +405,11 @@ export async function assessSecurity(db: Database, raw: unknown, adapter: Securi
       .update(runs)
       .set({
         state: partial ? 'partial' : 'succeeded',
-        identities: result.assets.some((a) => a.kind === 'identity' && a.discovery === 'complete')
-          ? result.identities
-          : [],
+        identities:
+          result.providerId === 'mock' &&
+          result.assets.some((a) => a.kind === 'identity' && a.discovery === 'complete')
+            ? result.identities
+            : [],
         reason: partial ? 'incomplete_discovery' : null,
         finishedAt: now,
         claim: null,

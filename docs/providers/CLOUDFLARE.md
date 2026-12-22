@@ -11,7 +11,7 @@ All provider requests use GET under `https://api.cloudflare.com/client/v4`. User
 
 ## Service matrix
 
-This matrix covers inventory only. Cloudflare security assessments are disabled. Live inventory acceptance, a separate read-only permission review and fixture coverage for each proposed security check remain outstanding. See the [security capability matrix](../security/PROVIDER_CAPABILITIES.md).
+This matrix covers inventory only. Cloudflare security assessments are disabled. Five [zone controls](../security/CLOUDFLARE_ASSESSMENTS.md) have synthetic transport coverage. Live inventory acceptance and a separately approved security credential remain outstanding. Do not add privileges to an inventory token. See the [security capability matrix](../security/PROVIDER_CAPABILITIES.md).
 
 The account lookup is mandatory. Each additional permission enables the corresponding service. Paths beginning with `…/` are relative to `/accounts/{account_id}/`. The service links point to the official v4 request and response schemas.
 

@@ -29,6 +29,7 @@ import {
 } from './schemas.js';
 
 export interface CloudflareAdapterOptions {
+  fixtureSecurity?: import('@cloudpilot/provider-core').SecurityAdapter;
   clientFactory?: (creds: CloudflareCredentials) => CloudflareApiClient;
   clientDefaults?: Partial<Omit<CloudflareClientOptions, 'apiToken'>>;
 }
@@ -366,7 +367,13 @@ export class CloudflareProviderAdapter implements CloudProviderAdapter {
   readonly requiresSecureSecretStore = true;
   readonly credentialSchema = cloudflareCredentialSchema;
 
-  constructor(private readonly options: CloudflareAdapterOptions = {}) {}
+  readonly security?: import('@cloudpilot/provider-core').SecurityAdapter;
+  constructor(private readonly options: CloudflareAdapterOptions = {}) {
+    const fixture = options.fixtureSecurity;
+    if (fixture && (process.env.VITEST !== 'true' || fixture.capabilities.mode !== 'fixture' ||
+        fixture.capabilities.providerId !== 'cloudflare')) throw Error('Cloudflare assessment disabled');
+    this.security = fixture;
+  }
 
   private parseCredentials(raw: Record<string, unknown>): CloudflareCredentials {
     const parsed = cloudflareCredentialSchema.safeParse(raw);

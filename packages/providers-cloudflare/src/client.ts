@@ -1,6 +1,5 @@
 import { ProviderError, withRateLimitRetry } from '@cloudpilot/provider-core';
-import { redactString } from '@cloudpilot/shared';
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   cloudflareAccountResultSchema,
   cloudflareD1Schema,
@@ -100,10 +99,30 @@ export function isCloudflareUnsupportedServiceError(
     (item) =>
       item.code === 10002 ||
       item.code === 10042 ||
-      /enable r2|not enabled|subscription required|not entangled|plan does not support/i.test(
-        item.message,
-      ),
+      /enable r2|not enabled|subscription required|not entangled|plan does not support/i.test(item.message),
   );
+}
+
+async function boundedText(response: Response, limit: number) {
+  const reader = response.body?.getReader();
+  if (!reader) throw Error('Empty response');
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let bytes = 0,
+    body = '';
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) return body + decoder.decode();
+      bytes += chunk.value.byteLength;
+      if (bytes > limit) {
+        await reader.cancel();
+        throw Error('Response too large');
+      }
+      body += decoder.decode(chunk.value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export class CloudflareApiClient {
@@ -130,10 +149,6 @@ export class CloudflareApiClient {
     this.sleep = options.sleep;
     this.semaphore = new ConcurrencySemaphore(Math.max(1, options.maxConcurrent ?? 3));
     this.logger = options.logger;
-  }
-
-  private redact(text: string): string {
-    return redactString(text, [this.apiToken]);
   }
 
   private makeError(
@@ -170,14 +185,9 @@ export class CloudflareApiClient {
     return finalUrl;
   }
 
-  private mapError(
-    status: number,
-    errors: CloudflareApiErrorItem[],
-    retryAfterMs?: number,
-  ): ProviderError {
+  private mapError(status: number, errors: CloudflareApiErrorItem[], retryAfterMs?: number): ProviderError {
     const primaryCode = errors[0]?.code;
-    const rawMessage = errors[0]?.message ?? `Cloudflare API returned HTTP ${status}`;
-    const message = this.redact(rawMessage);
+    const message = 'Cloudflare API returned HTTP ' + status;
     const details = {
       httpStatus: status,
       cfCodes: errors.map((e) => e.code),
@@ -277,13 +287,12 @@ export class CloudflareApiClient {
             clearTimeout(timer);
             const isAbort =
               err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
-            const safeMsg = this.redact(err instanceof Error ? err.message : 'Network error');
-            this.logger?.('warn', 'Cloudflare API request failed', { path, timeout: isAbort });
+            this.logger?.('warn', 'Cloudflare API request failed', { timeout: isAbort });
             throw this.makeError({
               code: 'UNAVAILABLE',
               message: isAbort
                 ? `Cloudflare API request timed out after ${this.timeoutMs}ms`
-                : `Unable to reach Cloudflare API: ${safeMsg}`,
+                : 'Unable to reach Cloudflare API',
               retryable: true,
             });
           }
@@ -292,7 +301,10 @@ export class CloudflareApiClient {
 
           let rawJson: unknown;
           try {
-            const body = await response.text();
+            const body = await boundedText(
+              response,
+              path.includes('/settings/') || path.endsWith('/dnssec') ? 65536 : 4194304,
+            );
             rawJson = JSON.parse(body, (_key, value) =>
               typeof value === 'string' ? value.replaceAll(this.apiToken, '[REDACTED]') : value,
             );
@@ -328,7 +340,12 @@ export class CloudflareApiClient {
             if (!response.ok && rawErrors.length > 0) {
               throw this.mapError(response.status, rawErrors, retryAfterMs);
             }
-            if (response.status >= 500 || response.status === 429 || response.status === 401 || response.status === 403) {
+            if (
+              response.status >= 500 ||
+              response.status === 429 ||
+              response.status === 401 ||
+              response.status === 403
+            ) {
               throw this.mapError(response.status, rawErrors, retryAfterMs);
             }
             throw this.makeError({
@@ -339,7 +356,12 @@ export class CloudflareApiClient {
           }
 
           const envelope = parsedEnvelope.data;
-          if (!response.ok || !envelope.success || envelope.result === null || envelope.result === undefined) {
+          if (
+            !response.ok ||
+            !envelope.success ||
+            envelope.result === null ||
+            envelope.result === undefined
+          ) {
             throw this.mapError(response.status, envelope.errors, retryAfterMs);
           }
 
@@ -360,13 +382,12 @@ export class CloudflareApiClient {
   }
 
   async verifyToken(accountId: string, tokenType: 'user' | 'account') {
-    const path =
-      tokenType === 'account' ? `/accounts/${accountId}/tokens/verify` : '/user/tokens/verify';
+    const path = tokenType === 'account' ? `/accounts/${accountId}/tokens/verify` : '/user/tokens/verify';
     const { result } = await this.request(path, tokenVerifyResultSchema);
     if (result.status !== 'active') {
       throw this.makeError({
         code: 'AUTH_FAILED',
-        message: `Cloudflare API token status is '${result.status}'`,
+        message: 'Cloudflare API token is not active',
       });
     }
     if (result.not_before && Date.parse(result.not_before) > Date.now()) {
@@ -394,7 +415,9 @@ export class CloudflareApiClient {
 
   private incompletePage(): never {
     throw this.makeError({
-      code: 'UNAVAILABLE', message: 'Incomplete Cloudflare pagination', retryable: false,
+      code: 'UNAVAILABLE',
+      message: 'Incomplete Cloudflare pagination',
+      retryable: false,
     });
   }
 
@@ -409,12 +432,16 @@ export class CloudflareApiClient {
     let pages: number | undefined;
     for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
       const { result, resultInfo: info } = await load(page);
+      if (info?.cursor || result.length > (info?.per_page ?? pageSize)) this.incompletePage();
       expected ??= info?.total_count;
       pages ??= info?.total_pages;
-      if ((info?.page !== undefined && info.page !== page) ||
-          (info?.count !== undefined && info.count !== result.length) ||
-          (info?.total_count !== undefined && info.total_count !== expected) ||
-          (info?.total_pages !== undefined && info.total_pages !== pages)) this.incompletePage();
+      if (
+        (info?.page !== undefined && info.page !== page) ||
+        (info?.count !== undefined && info.count !== result.length) ||
+        (info?.total_count !== undefined && info.total_count !== expected) ||
+        (info?.total_pages !== undefined && info.total_pages !== pages)
+      )
+        this.incompletePage();
 
       for (const item of result) {
         const id = identity(item);
@@ -448,8 +475,66 @@ export class CloudflareApiClient {
     return response;
   }
 
-  async listAllZones(accountId: string): Promise<CloudflareZone[]> {
-    return this.collectPages((page) => this.listZonesPage(accountId, page), 50, (zone) => zone.id);
+  async listAllZones(accountId: string, strictScope = false): Promise<CloudflareZone[]> {
+    return this.collectPages(
+      async (page) => {
+        const result = await this.listZonesPage(accountId, page);
+        if (strictScope) {
+          const info = result.resultInfo;
+          if (
+            info?.page !== page ||
+            info.total_count === undefined ||
+            info.total_pages === undefined ||
+            info.total_pages > 4 ||
+            info.total_count > 200 ||
+            result.result.some((zone) => zone.account?.id !== accountId || !/^[a-f0-9]{32}$/.test(zone.id))
+          )
+            this.incompletePage();
+        }
+        return result;
+      },
+      50,
+      (zone) => zone.id,
+    );
+  }
+
+  async readZoneSetting(
+    zoneId: string,
+    key: 'min_tls_version' | 'ssl' | 'always_use_https' | 'security_header' | 'dnssec',
+  ) {
+    if (!/^[a-f0-9]{32}$/.test(zoneId))
+      throw this.makeError({ code: 'INVALID_CONFIG', message: 'Invalid zone scope' });
+    const path = '/zones/' + zoneId;
+    if (key === 'dnssec') {
+      const { result } = await this.request(
+        path + '/dnssec',
+        z.object({
+          status: z.enum(['active', 'pending', 'disabled', 'pending-disabled', 'error']).nullish(),
+        }),
+      );
+      return result.status;
+    }
+    const settings = {
+      min_tls_version: z.enum(['1.0', '1.1', '1.2', '1.3']),
+      ssl: z.enum(['off', 'flexible', 'full', 'strict', 'origin_pull']),
+      always_use_https: z.enum(['on', 'off']),
+      security_header: z.object({
+        strict_transport_security: z
+          .object({ enabled: z.boolean(), max_age: z.number().int().nonnegative() })
+          .nullish(),
+      }),
+    };
+    if (!Object.hasOwn(settings, key))
+      throw this.makeError({ code: 'INVALID_CONFIG', message: 'Invalid setting' });
+    const { result } = await this.request(
+      path + '/settings/' + key,
+      z.object({ id: z.literal(key), value: settings[key].nullish() }),
+    );
+    if (typeof result.value === 'object' && result.value) {
+      const hsts = result.value.strict_transport_security;
+      return hsts ? hsts.enabled && hsts.max_age > 0 : null;
+    }
+    return result.value;
   }
 
   async listDnsRecordsPage(zoneId: string, page = 1, perPage = 100) {
@@ -464,7 +549,11 @@ export class CloudflareApiClient {
   }
 
   async listAllDnsRecordsForZone(zoneId: string): Promise<CloudflareDnsRecord[]> {
-    return this.collectPages((page) => this.listDnsRecordsPage(zoneId, page), 100, (record) => record.id);
+    return this.collectPages(
+      (page) => this.listDnsRecordsPage(zoneId, page),
+      100,
+      (record) => record.id,
+    );
   }
 
   async listWorkersScripts(accountId: string): Promise<CloudflareWorkerScript[]> {
@@ -476,15 +565,11 @@ export class CloudflareApiClient {
   }
 
   async listPagesProjectsPage(accountId: string, page = 1, perPage = DEFAULT_PAGES_PER_PAGE) {
-    return this.request(
-      `/accounts/${accountId}/pages/projects`,
-      cloudflarePagesProjectSchema.array(),
-      {
-        page,
-        // Cloudflare Pages Projects API rejects per_page > 10 with error code 8000024.
-        per_page: Math.min(DEFAULT_PAGES_PER_PAGE, Math.max(1, perPage)),
-      },
-    );
+    return this.request(`/accounts/${accountId}/pages/projects`, cloudflarePagesProjectSchema.array(), {
+      page,
+      // Cloudflare Pages Projects API rejects per_page > 10 with error code 8000024.
+      per_page: Math.min(DEFAULT_PAGES_PER_PAGE, Math.max(1, perPage)),
+    });
   }
 
   async listAllPagesProjects(accountId: string): Promise<CloudflarePagesProject[]> {
@@ -518,6 +603,8 @@ export class CloudflareApiClient {
         names.add(bucket.name);
         collected.push(bucket);
       }
+      if (resultInfo?.count !== undefined && resultInfo.count !== result.buckets.length)
+        this.incompletePage();
       const nextCursor = resultInfo?.cursor?.trim();
       if (!nextCursor) {
         if (total !== undefined && collected.length !== total) this.incompletePage();
@@ -531,25 +618,43 @@ export class CloudflareApiClient {
   }
 
   private listAccountItems<T extends z.ZodTypeAny>(
-    path: string, schema: T, identity: (item: z.output<T>) => string, probe: boolean,
+    path: string,
+    schema: T,
+    identity: (item: z.output<T>) => string,
+    probe: boolean,
     filters: Record<string, string> = {},
   ): Promise<z.output<T>[]> {
     const perPage = probe ? 1 : 20;
-    const load = (page: number) => this.request(path, schema.array(), { ...filters, page, per_page: perPage });
+    const load = (page: number) =>
+      this.request(path, schema.array(), { ...filters, page, per_page: perPage });
     return probe ? load(1).then((response) => response.result) : this.collectPages(load, perPage, identity);
   }
 
   listDatabases(accountId: string, probe = false) {
-    return this.listAccountItems(`/accounts/${accountId}/d1/database`, cloudflareD1Schema, (d) => d.uuid, probe);
+    return this.listAccountItems(
+      `/accounts/${accountId}/d1/database`,
+      cloudflareD1Schema,
+      (d) => d.uuid,
+      probe,
+    );
   }
 
   listNamespaces(accountId: string, probe = false) {
-    return this.listAccountItems(`/accounts/${accountId}/storage/kv/namespaces`, cloudflareNamespaceSchema, (ns) => ns.id, probe);
+    return this.listAccountItems(
+      `/accounts/${accountId}/storage/kv/namespaces`,
+      cloudflareNamespaceSchema,
+      (ns) => ns.id,
+      probe,
+    );
   }
 
   async listTunnels(accountId: string, probe = false) {
     const tunnels = await this.listAccountItems(
-      `/accounts/${accountId}/cfd_tunnel`, cloudflareTunnelSchema, (t) => t.id, probe, { is_deleted: 'false' },
+      `/accounts/${accountId}/cfd_tunnel`,
+      cloudflareTunnelSchema,
+      (t) => t.id,
+      probe,
+      { is_deleted: 'false' },
     );
     if (tunnels.some((t) => t.account_tag && t.account_tag !== accountId)) {
       throw this.makeError({ code: 'PERMISSION_DENIED', message: 'Tunnel belongs to another account' });
@@ -558,6 +663,11 @@ export class CloudflareApiClient {
   }
 
   listQueues(accountId: string, probe = false) {
-    return this.listAccountItems(`/accounts/${accountId}/queues`, cloudflareQueueSchema, (q) => q.queue_id, probe);
+    return this.listAccountItems(
+      `/accounts/${accountId}/queues`,
+      cloudflareQueueSchema,
+      (q) => q.queue_id,
+      probe,
+    );
   }
 }

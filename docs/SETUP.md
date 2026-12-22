@@ -7,7 +7,9 @@ Use Node.js 22 or newer, pnpm 10.0.0 from the root package manifest and Docker C
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 pnpm install --frozen-lockfile
+if ($LASTEXITCODE) { throw 'Install failed' }
 pnpm build
+if ($LASTEXITCODE) { throw 'Build failed' }
 ```
 
 Review `.env` locally. Keep secrets out of version control. The local template points PostgreSQL at `127.0.0.1:5433`, Redis at `127.0.0.1:6379` and the test OpenBao service at `127.0.0.1:8200`. Change the sample passwords and generate a random `BETTER_AUTH_SECRET` of at least 32 characters for any shared installation.
@@ -17,14 +19,17 @@ Choose one configuration below. The API and worker must use the same PostgreSQL 
 ## Mock Cloud development
 
 ```powershell
-docker compose up -d
-docker compose ps
+docker compose up -d --wait
+if ($LASTEXITCODE) { throw 'Core services unavailable' }
 ```
 
-Wait for the services to become healthy. For a new disposable database, apply all six migrations through `0005_security_foundation.sql`. Check that `DATABASE_URL` and any `DIRECT_DATABASE_URL` target the intended database first. The migration tool prefers the direct URL. Review the migration journal and back up any existing target before upgrading. For this hosted installation, review the [migration incident](testing/PHASE_6_REPORT.md#hosted-migration-incident) first.
+A fresh disposable development stack uses seven migrations through `0006_assessment_provenance.sql`. The migration CLI ignores generic dotenv files. Set both URLs explicitly in the shell. These defaults are only for the new local example. Check the application configuration separately and stop on any mismatch. Back up existing databases and review the journal before upgrades. Read [migration safeguards](security/MIGRATION_SAFEGUARDS.md) and the [hosted incident](testing/PHASE_6_REPORT.md#hosted-migration-incident).
 
 ```powershell
-pnpm db:migrate
+$env:DATABASE_URL = 'postgresql://cloudpilot:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot'
+$env:DIRECT_DATABASE_URL = $env:DATABASE_URL
+pnpm --filter @cloudpilot/db db:migrate --target=local
+if ($LASTEXITCODE) { throw 'Migration failed' }
 pnpm dev
 ```
 
@@ -35,7 +40,8 @@ pnpm dev
 Use an isolated database and queue or your intended hardened installation. Start only the dependencies you need locally. For a new local database, run the migration step above once.
 
 ```powershell
-docker compose up -d postgres redis
+docker compose up -d --wait postgres redis
+if ($LASTEXITCODE) { throw 'Core services unavailable' }
 ```
 
 For a **new** persistent store, follow the [bootstrap and key custody instructions](security/OPENBAO_HARDENING.md), then run the following command once.
@@ -68,9 +74,14 @@ Expect `postgres`, `redisQueue` and `secrets` to report `ok`. For Cloudflare als
 Use separate local PostgreSQL and Redis instances for the simulator. Run the following from the repository root after verifying that both database URLs point to the intended **disposable local database**. Ensure `.env` exists and dependencies are installed as described above.
 
 ```powershell
-docker compose up -d postgres redis
+docker compose up -d --wait postgres redis
+if ($LASTEXITCODE) { throw 'Core services unavailable' }
 pnpm build
-pnpm db:migrate
+if ($LASTEXITCODE) { throw 'Build failed' }
+$env:DATABASE_URL = 'postgresql://cloudpilot:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot'
+$env:DIRECT_DATABASE_URL = $env:DATABASE_URL
+pnpm --filter @cloudpilot/db db:migrate --target=local
+if ($LASTEXITCODE) { throw 'Migration failed' }
 ```
 
 For a fresh isolated installation only, use `node infra/openbao/scripts/bootstrap.mjs` to create the three local roles. On an existing installation, follow [the role upgrade and mount guidance](security/OPENBAO_HARDENING.md). An older two-role configuration lacks management access. Do not bootstrap over missing storage.
@@ -98,13 +109,19 @@ The second process uses `operations.env`. For an installed build with isolated p
 
 ## FinOps simulator
 
-Use a disposable test configuration. Inspect `DATABASE_URL` and `DIRECT_DATABASE_URL` privately before migrating. Both must point at the intended local test database. The migrator prefers the direct URL. Do not use a hosted configuration for browser tests.
+Use a disposable test configuration. Inspect `DATABASE_URL` and `DIRECT_DATABASE_URL` privately before migrating. Both must point at the intended local test database. The migrator requires matching direct connections. Do not use a hosted configuration for browser tests.
 
 ```powershell
 pnpm install --frozen-lockfile
-docker compose up -d
+if ($LASTEXITCODE) { throw 'Install failed' }
+docker compose up -d --wait
+if ($LASTEXITCODE) { throw 'Core services unavailable' }
 pnpm build
-pnpm db:migrate
+if ($LASTEXITCODE) { throw 'Build failed' }
+$env:DATABASE_URL = 'postgresql://cloudpilot:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot'
+$env:DIRECT_DATABASE_URL = $env:DATABASE_URL
+pnpm --filter @cloudpilot/db db:migrate --target=local
+if ($LASTEXITCODE) { throw 'Migration failed' }
 pnpm dev
 ```
 
@@ -119,14 +136,19 @@ See [billing permissions and capabilities](finops/PROVIDER_CAPABILITIES.md). For
 
 ## Monitoring
 
-Use a **fresh disposable checkout or an approved installation**. Check both `DATABASE_URL` and `DIRECT_DATABASE_URL` privately. The direct URL takes precedence for migrations, while the applications use the regular URL. Do not run a migrator against an unapproved hosted target. Read [migration readiness](testing/PHASE_4_1_READINESS.md) and confirm a protected backup before any upgrade. The script applies every pending migration, including 0002 and 0003 on older installations.
+Use a **fresh disposable checkout or an approved installation**. Check both `DATABASE_URL` and `DIRECT_DATABASE_URL` privately. Use identical explicit migration URLs and check the application URL separately. Do not run a migrator against an unapproved hosted target. Read [migration readiness](testing/PHASE_4_1_READINESS.md) and confirm a protected backup before any upgrade. The script applies every pending migration, including 0002 and 0003 on older installations.
 
 For a new local environment, use the example configuration with PostgreSQL on 5433, Redis on 6379 and development OpenBao for mock accounts. Leave existing local environments and keys intact. On the verified empty target, start the core stack, build and apply migrations. Confirm `0004_observability_foundation.sql` is included.
 
 ```powershell
-docker compose up -d
+docker compose up -d --wait
+if ($LASTEXITCODE) { throw 'Core services unavailable' }
 pnpm build
-pnpm db:migrate
+if ($LASTEXITCODE) { throw 'Build failed' }
+$env:DATABASE_URL = 'postgresql://cloudpilot:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot'
+$env:DIRECT_DATABASE_URL = $env:DATABASE_URL
+pnpm --filter @cloudpilot/db db:migrate --target=local
+if ($LASTEXITCODE) { throw 'Migration failed' }
 ```
 
 Set the following in the local root `.env` for the API and workers. Leave the origins empty unless a deployment operator has authorized specific endpoints.
@@ -159,12 +181,12 @@ $env:DATABASE_URL = 'postgresql://cloudpilot:cloudpilot_dev_password@127.0.0.1:5
 $env:DIRECT_DATABASE_URL = $env:DATABASE_URL
 pnpm build
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-pnpm db:migrate
+pnpm --filter @cloudpilot/db db:migrate --target=local
 if ($LASTEXITCODE -ne 0) { throw 'Migration failed' }
 pnpm dev
 ```
 
-The migrator prefers `DIRECT_DATABASE_URL`. A remote connection must match an explicit command-line `--confirm-target=host:port/database`. An environment file alone cannot authorize a remote migration. Marked browser test stacks reject remote migration targets. Only simple connection options are accepted. Verify the target and obtain deployment approval independently.
+Use the [migration checks](security/MIGRATION_SAFEGUARDS.md) for all targets. Hosted deployment requires a separate approved operator procedure. The previous migration incident is still open. Keep migrations 0005 and 0006 off that installation.
 
 Start the security worker in a separate shell at the checkout root. For the local defaults above use these values.
 
@@ -184,6 +206,8 @@ The development API and inventory worker read the local `.env` under Turbo. Conf
 5. In **Security Assessment History** choose **View controls** on a finished run. Compare its coverage with a later assessment. A failed collection can have no recorded evidence. If the overview is stale, verify inventory and policy, complete a successful sync and reassess.
 6. **Credential Security** shows metadata only. **Compliance Controls** reports technical evidence for a custom framework. See [scope](security/PROVIDER_CAPABILITIES.md) and [rollback](testing/PHASE_6_REPORT.md#rollback).
 
+Select a provider and account to see the assessment source. Cloudflare shows a disabled, fixture-only notice. The API cannot schedule or start those assessments. No additional token is needed. To test the five zone rules after building, run `pnpm --filter @cloudpilot/providers-cloudflare test`. See [Cloudflare scope](security/CLOUDFLARE_ASSESSMENTS.md).
+
 For optional offline analysis, put an authorized vulnerability-only Trivy JSON report from this checkout, its dependencies or an approved image at `build/security/trivy.json` and run `pnpm security:report` after build. The file must be local, no larger than 2 MiB. The helper prints validated advisory fields. It never launches a scanner or modifies dependencies.
 
 ## Operation and troubleshooting
@@ -192,6 +216,20 @@ For optional offline analysis, put an authorized vulnerability-only Trivy JSON r
 - If the worker cannot query `cloud_accounts`, check database reachability, schema access and the migration journal in the target database. A query error alone does not prove a missing table. Avoid schema resets.
 - Set `SYNC_INTERVAL_MINUTES` in the root `.env` for periodic discovery. The default is 15 minutes. Set it to 0 to disable periodic discovery while retaining queue recovery. `WORKER_CONCURRENCY` defaults to 4. `SYNC_STALE_AFTER_MINUTES` controls API warnings and defaults to 15.
 - **Sync Runs** shows account history. Check the affected service's permissions under **Cloud Accounts** for a partial result. Reconnect after token expiry and use **Sync** for a manual refresh.
+
+## Release verification
+
+Use a clean test shell with no inherited application, hosted database, PostgreSQL, vault, Cloudflare, queue or dotenv overrides. Read the [release gates](PHASE_6_2_CHECKLIST.md) and [acceptance plan](security/RELEASE_ACCEPTANCE.md). Run the following only with authorization for new disposable test databases. The embedded tests execute the repository SQL in isolated PGlite databases. Their outcome provides no hosted upgrade or recovery evidence.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+pnpm install --frozen-lockfile
+if ($LASTEXITCODE) { throw 'Frozen install failed' }
+pnpm exec turbo run lint check-types build test --concurrency=1 --force --output-logs=errors-only
+if ($LASTEXITCODE) { throw 'Release tests failed' }
+```
+
+Migration files use LF endings to keep Drizzle digests stable across Windows and CI. Investigate any journal mismatch with the database owner. Never rewrite applied SQL or journal entries to suppress a failure.
 
 ## Tests
 
@@ -202,7 +240,11 @@ pnpm --filter @cloudpilot/web exec playwright install chromium
 
 The API and worker suites each start embedded PostgreSQL databases. Their pnpm scripts cap Vitest at two workers. Run one Turbo task at a time on a 12 GB machine, then run the browser tests separately.
 
-All browser tests require a disposable stack. Verify database, cache, vault and ports before startup. Generate a fresh `$env:CLOUDPILOT_E2E_ID = [guid]::NewGuid().ToString()` and pass that value to both the disposable API and Playwright. Never set it on the regular development API. The preflight verifies the marker through the web proxy before creating records. The suite registers users and creates workspaces, credentials and inventory. It uses Mock Cloud and intercepted Cloudflare responses. No live cloud credentials are needed. Set `PLAYWRIGHT_BASE_URL` to the test console if its port differs from 5173. Set `CLOUDPILOT_SCREENSHOT_DIR` to an absolute directory to capture evidence.
+All browser tests require a disposable stack. Only run migrations against newly created and verified test services for this review. Use the [CI service configuration](../.github/workflows/ci.yml) as a reference.
+
+1. In the dedicated test shell set `$env:CLOUDPILOT_E2E_ID = [guid]::NewGuid().ToString()` before startup. Never set this on the regular development API. Label the disposable PostgreSQL container with the same marker.
+2. Verify database, cache, vault, project and ports. Set both matching loopback URLs for `cloudpilot_test`, the full container ID and project as described in [migration safeguards](security/MIGRATION_SAFEGUARDS.md). Run `pnpm --filter @cloudpilot/db db:migrate --target=test`. Stop on a nonzero exit.
+3. Pass the same marker to the disposable API and Playwright. Set `PLAYWRIGHT_BASE_URL` to the test console if its port differs from 5173. Use an absolute `CLOUDPILOT_SCREENSHOT_DIR` for console evidence. The preflight verifies the marker through the web proxy before creating users, workspaces, synthetic credentials or inventory. Tests use Mock Cloud and intercepted Cloudflare responses.
 
 ```powershell
 pnpm --filter @cloudpilot/web test:e2e

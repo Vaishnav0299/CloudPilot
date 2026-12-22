@@ -21,7 +21,6 @@ const connection = {
 const { db, pool } = createDatabase(url);
 const registry = new ProviderRegistry();
 registry.register(new MockCloudProvider());
-const adapter = registry.get('mock').security!;
 const queue = new Queue('security-assessment', {
   connection: { ...connection, maxRetriesPerRequest: 1, enableOfflineQueue: false },
 });
@@ -29,7 +28,7 @@ const worker = new Worker(
   'security-assessment',
   async (job) => {
     try {
-      await assessSecurity(db, job.data, adapter);
+      await assessSecurity(db, job.data, registry);
     } catch {
       throw Error('Security assessment interrupted');
     }

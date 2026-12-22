@@ -41,13 +41,50 @@ test('simulated posture, findings, IAM review, controls, policy and recovery', a
         fullPage: true,
       });
   };
+  // Inject only the disabled account presentation. All six mock workflows use the isolated application.
+  await page.route('**/security/capabilities?*', async (route) => {
+    const response = await route.fetch(),
+      body = await response.json();
+    body.items.push({
+      id: 'cf-fixture',
+      name: 'Test zone',
+      provider: 'cloudflare',
+      status: 'connected',
+      supported: false,
+      assessmentSupport: 'fixture_only',
+      catalogVersion: 1,
+    });
+    await route.fulfill({ response, json: body });
+  });
+  await page.route('**/security/overview?accountId=cf-fixture', async (route) => {
+    await route.fulfill({
+      json: {
+        latest: null,
+        stale: false,
+        notifications: [],
+        supported: false,
+        summary: { score: null, coverage: null },
+      },
+    });
+  });
   await page.goto('/');
   await click('Security Overview');
   await expect(page.getByText(/No assessments yet/)).toBeVisible();
   await click('Run assessment');
   await visible('succeeded');
   await visible('Simulated · Mock Cloud');
+  await expect(page.getByText(/mock catalog v1/)).toBeVisible();
   await capture('overview');
+  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
+  await provider.selectOption('cloudflare');
+  await visible('Cloudflare · Fixture-tested only');
+  await expect(page.getByText(/Cloudflare live assessments are disabled/)).toBeVisible();
+  await visible('Unavailable');
+  await expect(page.getByRole('button', { name: 'Run assessment' })).toHaveCount(0);
+  await expect(page.getByText(/Simulated · Mock Cloud/)).toHaveCount(0);
+  await capture('cloudflare-disabled');
+  await provider.selectOption('mock');
+  await visible('Simulated · Mock Cloud');
   await click('Mark read');
   await visible('Read');
   await click('View findings');

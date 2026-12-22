@@ -1,5 +1,7 @@
 import { sql } from 'drizzle-orm';
 import type {
+  IacApprovalState, IacEngine, IacEnvironment, IacExecutionMode, IacLogLevel, IacLogStage,
+  IacPlanState, IacPlanSummary, IacStateBackend, IacVariables,
   SecurityPolicy, SecurityScenario, SecurityIdentity, SecurityKind, SecurityCheck, FindingState, Severity,
   AlertState, Observation, Scenario, RuleKind, BudgetInput, CostLine, Currency, ActionName, ActionParams, OperationPreview, OperationState, OperationPolicy, Protection,
   CloudAccountStatus,
@@ -549,6 +551,7 @@ export const securitySources=pgTable('security_sources',{
  nextAt:instant('next_at'),lastRequest:instant('last_request'),
 },t=>[accountFK(t),primaryKey({columns:[t.workspaceId,t.accountId]}),index('security_due').on(t.nextAt)]).enableRLS();
 export const securityRuns=pgTable('security_runs',{
+ provenance:jsonb('provenance').$type<import('@cloudpilot/shared').SecurityProvenance>(),
  ...scopedAccount(),id:key(),createdAt:created(),trigger:text('trigger').notNull(),scenario:text('scenario').$type<SecurityScenario>().notNull(),
  revision:integer('revision').notNull(),policyVersion:integer('policy_version').notNull(),state:text('state').notNull().default('queued'),
  claim:text('claim'),heartbeat:instant('heartbeat').notNull().defaultNow(),attempts:integer('attempts').notNull().default(0),
@@ -595,7 +598,126 @@ export const securityExceptions=pgTable('security_exceptions',{
 },t=>[findingFK(t),index('security_expiration').on(t.status,t.expiresAt),
  uniqueIndex('security_open_exception').on(t.workspaceId,t.findingId).where(sql`status in ('pending','approved')`)]).enableRLS();
 
+// Phase 7.1 IaC foundation: plan-only, tenant-bound, RLS-enabled, zero raw credentials or state blobs.
+export const iacStacks = pgTable('iac_stacks', {
+  ...scopedAccount(),
+  id: key(),
+  name: text('name').notNull(),
+  description: text('description'),
+  engine: text('engine').$type<IacEngine>().notNull(),
+  engineVersion: text('engine_version').notNull(),
+  workingDir: text('working_dir').notNull(),
+  environment: text('environment').$type<IacEnvironment>().notNull().default('development'),
+  stateBackend: text('state_backend').$type<IacStateBackend>().notNull().default('pg_encrypted'),
+  stateRef: text('state_ref').notNull(),
+  autoApply: boolean('auto_apply').notNull().default(false),
+  allowDestroy: boolean('allow_destroy').notNull().default(false),
+  createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
+  createdAt: created(),
+  updatedAt: instant('updated_at').defaultNow().notNull(),
+}, (t) => [
+  accountFK(t),
+  unique('iac_stack_scope').on(t.workspaceId, t.accountId, t.id),
+  unique('iac_stack_ws_id').on(t.workspaceId, t.id),
+  unique('iac_stack_ws_name').on(t.workspaceId, t.name),
+  index('iac_stacks_workspace_idx').on(t.workspaceId, t.createdAt),
+]).enableRLS();
+
+export const iacStateMetadata = pgTable('iac_state_metadata', {
+  ...scopedAccount(),
+  stackId: text('stack_id').notNull(),
+  stateRef: text('state_ref').notNull(),
+  lineage: text('lineage'),
+  serial: integer('serial').notNull().default(0),
+  schemaVersion: integer('schema_version').notNull().default(1),
+  checksumSha256: text('checksum_sha256'),
+  lockedByRunId: text('locked_by_run_id'),
+  lockedAt: instant('locked_at'),
+  updatedAt: instant('updated_at').defaultNow().notNull(),
+}, (t) => [
+  foreignKey({
+    columns: [t.workspaceId, t.accountId, t.stackId],
+    foreignColumns: [iacStacks.workspaceId, iacStacks.accountId, iacStacks.id],
+  }).onDelete('cascade'),
+  primaryKey({ columns: [t.workspaceId, t.stackId] }),
+]).enableRLS();
+
+export const iacPlanRuns = pgTable('iac_plan_runs', {
+  ...scopedAccount(),
+  id: key(),
+  stackId: text('stack_id').notNull(),
+  engine: text('engine').$type<IacEngine>().notNull(),
+  engineVersion: text('engine_version').notNull(),
+  mode: text('mode').$type<IacExecutionMode>().notNull().default('plan'),
+  trigger: text('trigger').$type<'manual' | 'drift_check'>().notNull().default('manual'),
+  state: text('state').$type<IacPlanState>().notNull().default('queued'),
+  credentialVersion: integer('credential_version').notNull(),
+  variables: jsonb('variables').$type<IacVariables>().notNull().default({}),
+  summary: jsonb('summary').$type<IacPlanSummary>(),
+  planDigest: text('plan_digest'),
+  hasDestructiveChanges: boolean('has_destructive_changes').notNull().default(false),
+  claim: text('claim'),
+  attempts: integer('attempts').notNull().default(0),
+  heartbeat: instant('heartbeat').notNull().defaultNow(),
+  errorCode: text('error_code'),
+  durationMs: integer('duration_ms'),
+  requestedBy: text('requested_by').references(() => user.id, { onDelete: 'set null' }),
+  correlationId: text('correlation_id').notNull(),
+  cancelRequestedAt: instant('cancel_requested_at'),
+  createdAt: created(),
+  startedAt: instant('started_at'),
+  finishedAt: instant('finished_at'),
+}, (t) => [
+  foreignKey({
+    columns: [t.workspaceId, t.accountId, t.stackId],
+    foreignColumns: [iacStacks.workspaceId, iacStacks.accountId, iacStacks.id],
+  }).onDelete('cascade'),
+  unique('iac_run_scope').on(t.workspaceId, t.stackId, t.id),
+  unique('iac_run_ws_id').on(t.workspaceId, t.id),
+  uniqueIndex('iac_active_stack').on(t.workspaceId, t.stackId).where(sql`state in ('queued','running')`),
+  index('iac_runs_ready').on(t.state, t.heartbeat),
+  index('iac_runs_history').on(t.workspaceId, t.stackId, t.createdAt),
+]).enableRLS();
+
+export const iacExecutionLogs = pgTable('iac_execution_logs', {
+  ...scopedAccount(),
+  stackId: text('stack_id').notNull(),
+  runId: text('run_id').notNull(),
+  seq: integer('seq').notNull(),
+  level: text('level').$type<IacLogLevel>().notNull(),
+  stage: text('stage').$type<IacLogStage>().notNull(),
+  message: text('message').notNull(),
+  createdAt: created(),
+}, (t) => [
+  foreignKey({
+    columns: [t.workspaceId, t.stackId, t.runId],
+    foreignColumns: [iacPlanRuns.workspaceId, iacPlanRuns.stackId, iacPlanRuns.id],
+  }).onDelete('cascade'),
+  primaryKey({ columns: [t.runId, t.seq] }),
+  index('iac_logs_ws_run').on(t.workspaceId, t.runId, t.seq),
+]).enableRLS();
+
+export const iacApprovals = pgTable('iac_approvals', {
+  ...scopedAccount(),
+  id: key(),
+  stackId: text('stack_id').notNull(),
+  runId: text('run_id').notNull(),
+  planDigest: text('plan_digest').notNull(),
+  decision: text('decision').$type<IacApprovalState>().notNull(),
+  reason: text('reason').notNull(),
+  actor: text('actor').references(() => user.id, { onDelete: 'set null' }),
+  expiresAt: instant('expires_at').notNull(),
+  createdAt: created(),
+}, (t) => [
+  foreignKey({
+    columns: [t.workspaceId, t.stackId, t.runId],
+    foreignColumns: [iacPlanRuns.workspaceId, iacPlanRuns.stackId, iacPlanRuns.id],
+  }).onDelete('cascade'),
+  unique('iac_approval_run').on(t.workspaceId, t.runId),
+]).enableRLS();
+
 export const schema = {
+  iacStacks, iacStateMetadata, iacPlanRuns, iacExecutionLogs, iacApprovals,
   securityRulesTable,securityPolicies,securitySources,securityRuns,securityControls,securityFindings,securityEvents,securityExceptions,
   monitoringSources,monitoringTargets,monitoringRuns,uptimeMonitors,uptimeResults,alertRules,alertInstances,monitoringNotifications,maintenanceWindows,
   billingAccounts,billingSources,billingMappings,billingRuns,billingDaily,costRecords,billingSettings,exchangeRates,

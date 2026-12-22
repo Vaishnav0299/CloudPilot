@@ -1,3 +1,4 @@
+export { MockIacExecutor } from './iac.js';
 import {mockSecurity} from './security.js';
 import {mockMonitoring} from './monitoring.js';
 import { mockBilling } from './billing.js';

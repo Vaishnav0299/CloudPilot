@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, ArrowRight } from 'lucide-react';
 import {
   assessmentScenarios,
+  cloudflareRuleIds,
   findingStates,
   framework,
   hasPermission,
@@ -11,6 +12,7 @@ import {
   severities,
   type SecurityPolicy,
   type SecurityCheck,
+  type SecurityOrigin,
   type SecurityIdentity,
   type SecurityProposal,
   type WorkspaceRole,
@@ -36,11 +38,14 @@ interface Account {
   provider: string;
   status: string;
   supported: boolean;
+  assessmentSupport: 'simulated' | 'fixture_only' | 'unsupported';
+  catalogVersion: number | null;
   hours: number | null;
   scenario: string | null;
   nextAt: string | null;
 }
 interface Run {
+  origin: SecurityOrigin | null;
   id: string;
   state: string;
   scenario: string;
@@ -77,7 +82,7 @@ interface Finding {
   severity: string;
   status: string;
   kind: string;
-  check: SecurityCheck;
+  check: SecurityCheck & { origin?: SecurityOrigin };
   createdAt: string;
   lastDetected: string;
   evaluatedAt: string;
@@ -94,7 +99,7 @@ interface Exception {
 }
 interface Control {
   name: string | null;
-  check: SecurityCheck;
+  check: SecurityCheck & { origin?: SecurityOrigin };
   evaluatedAt: string;
   fingerprint: string;
 }
@@ -114,13 +119,23 @@ const grid = 'grid gap-3 sm:grid-cols-2 xl:grid-cols-4';
 const label = 'grid min-w-0 gap-1.5 text-xs font-medium';
 const at = (v: string | null) => (v ? new Date(v).toLocaleString() : 'Unknown');
 const pretty = (s: string) => s.replaceAll('_', ' ');
+const sourceLabel = (origin?: SecurityOrigin | null) =>
+  origin?.mode === 'fixture'
+    ? 'Fixture · No live evidence'
+    : origin?.mode === 'live'
+      ? 'Live assessment'
+      : origin?.mode === 'simulated'
+        ? 'Simulated'
+        : 'Unknown origin';
+const runLabel = (run: Run) =>
+  run.origin?.mode === 'simulated' ? 'Simulated · ' + run.scenario : sourceLabel(run.origin);
 const nameOf = (f: Finding) => f.resource ?? 'Account identities';
 const evidence = (c: SecurityCheck) =>
   c.evidence.field +
   ' = ' +
   (c.evidence.value ?? 'unknown') +
   ' · expected ' +
-  (c.ruleId === 'EXPIRY' ? '> ' : c.ruleId === 'AGE' ? '≤ ' : '') +
+  (c.ruleId === 'CF-TLS' ? '≥ ' : c.ruleId === 'EXPIRY' ? '> ' : c.ruleId === 'AGE' ? '≤ ' : '') +
   String(c.evidence.expected);
 function State({ state }: { state: string }) {
   return (
@@ -172,7 +187,10 @@ function ControlRows({ data }: { data: ControlPage }) {
               {x.check.control} · {x.check.title} · {x.name ?? 'Account identities'}
             </p>
             <p className={muted}>
-              {x.check.ruleId} v{x.check.version} · {evidence(x.check)} · {at(x.evaluatedAt)}
+              {sourceLabel(x.check.origin)} · {x.check.ruleId} v{x.check.version} · {evidence(x.check)} ·{' '}
+              {at(x.evaluatedAt)}
+              {x.check.reason &&
+                ' · ' + (x.check.reason === 'denied' ? 'Missing permission' : pretty(x.check.reason))}
             </p>
           </div>
           <State state={x.check.state} />
@@ -195,7 +213,7 @@ function HistoricalControls({ base, accountId, runId }: { base: string; accountI
   if (result.error) return <Feedback error={result.error} />;
   return (
     <div className="mt-3 space-y-3 rounded-md bg-muted/40 p-3">
-      <h3 className="font-medium">Recorded controls · Simulated</h3>
+      <h3 className="font-medium">Recorded controls</h3>
       {result.data.items.length ? (
         <ControlRows data={result.data} />
       ) : (
@@ -259,6 +277,9 @@ function PolicyForm({
         ...Object.fromEntries(Object.keys(requirements).map((k) => [k, data.has(k)])),
         expiryDays: Number(data.get('days')),
         threshold: data.get('threshold'),
+        cloudflareSeverity: Object.fromEntries(
+          cloudflareRuleIds.filter((id) => data.get(id)).map((id) => [id, data.get(id)]),
+        ),
       },
     });
   }
@@ -287,6 +308,25 @@ function PolicyForm({
           </select>
         </label>
       </div>
+      <details>
+        <summary className="cursor-pointer text-sm">Cloudflare severity overrides · Fixture only</summary>
+        <p className={muted}>
+          These rules have no live execution. Require encryption applies to TLS, SSL, HTTPS and HSTS.
+        </p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          {cloudflareRuleIds.map((id) => (
+            <label className={label} key={id}>
+              {id}
+              <select className={field} name={id} defaultValue={p.cloudflareSeverity?.[id] ?? ''}>
+                <option value="">Catalog default</option>
+                {severities.map((s) => (
+                  <option key={s}>{s}</option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      </details>
       <p className={muted}>High and critical findings always notify. Changes apply on the next assessment.</p>
       <Button type="submit" disabled={busy}>
         Save policy
@@ -518,7 +558,12 @@ export default function Security({ workspaceId, role, section, navigate }: Props
             Read-only configuration review · No automated changes
           </p>
         </div>
-        {account?.supported && <Badge tone="warning">Simulated · Mock Cloud</Badge>}
+        {account?.supported && account.provider === 'mock' && (
+          <Badge tone="warning">Simulated · Mock Cloud</Badge>
+        )}
+        {account?.assessmentSupport === 'fixture_only' && (
+          <Badge tone="warning">Cloudflare · Fixture-tested only</Badge>
+        )}
       </div>
       <Feedback error={err} />
       {accounts.isPending ? (
@@ -576,7 +621,9 @@ export default function Security({ workspaceId, role, section, navigate }: Props
           </div>
           {account && !account.supported && (
             <p className={panel}>
-              Security assessment unsupported for this provider. No cloud request will be sent.
+              {account.assessmentSupport === 'fixture_only'
+                ? 'Cloudflare live assessments are disabled. Five zone controls have been tested with fixtures only. No security token is requested.'
+                : 'Security assessment unsupported for this provider. No cloud request will be sent.'}
             </p>
           )}
           {account?.status !== 'connected' && account && (
@@ -599,10 +646,14 @@ export default function Security({ workspaceId, role, section, navigate }: Props
                   <div className="flex flex-wrap items-center gap-2">
                     <State state={r.state} />
                     <span className={muted}>
-                      Simulated · {r.scenario} · Policy v{r.policyVersion} · {at(r.finishedAt ?? r.createdAt)}
+                      {runLabel(r)} · Policy v{r.policyVersion} · {at(r.finishedAt ?? r.createdAt)}
+                      {r.origin && ' · ' + r.origin.providerId + ' catalog v' + r.origin.catalogVersion}
                     </span>
                   </div>
                   {r.reason && <span className="text-sm">{pretty(r.reason)}</span>}
+                  {r.state === 'partial' && (
+                    <p>Partial coverage. Prior findings are retained and no score is published.</p>
+                  )}
                 </div>
               )}
               {section === 'security' && (
@@ -740,7 +791,7 @@ export default function Security({ workspaceId, role, section, navigate }: Props
                             <State state={f.status} />
                           </div>
                           <p className="my-1 break-words">
-                            {nameOf(f)} · {f.account} · {f.provider} · Simulated
+                            {nameOf(f)} · {f.account} · {f.provider} · {sourceLabel(f.check.origin)}
                           </p>
                           <p className={muted}>
                             {f.id.slice(0, 8)} · {f.check.ruleId} v{f.check.version} · Last evaluated{' '}
@@ -777,7 +828,8 @@ export default function Security({ workspaceId, role, section, navigate }: Props
                       <div className={row}>
                         <div>
                           <p>
-                            Simulated · {h.scenario} · {h.trigger} · Policy v{h.policyVersion}
+                            {runLabel(h)} · {h.trigger} · Policy v{h.policyVersion}
+                            {h.origin && ' · Catalog v' + h.origin.catalogVersion}
                           </p>
                           <p className={muted}>
                             {at(h.createdAt)} ·{' '}
@@ -914,6 +966,9 @@ export default function Security({ workspaceId, role, section, navigate }: Props
                 <>
                   <section className={panel + ' space-y-3'}>
                     <h2 className="font-semibold">Connection metadata</h2>
+                    {account.provider === 'cloudflare' && (
+                      <p>Inventory access only. No Cloudflare security credential is connected.</p>
+                    )}
                     <p>
                       {c.type} · {c.scope} · Reference {c.reference}
                     </p>
@@ -941,29 +996,31 @@ export default function Security({ workspaceId, role, section, navigate }: Props
                       </p>
                     )}
                   </section>
-                  <section className={panel + ' space-y-3'}>
-                    <h2 className="font-semibold">Simulated identities and roles</h2>
-                    <p className={muted}>
-                      Mock metadata describes reported grants only. Effective permissions may differ.
-                    </p>
-                    {!r?.identities.length && <p>No identity evidence available.</p>}
-                    {r?.identities.map((i) => (
-                      <div key={i.name} className="space-y-1 border-t pt-3">
-                        <p>
-                          {i.name} · {i.role} · {pretty(i.permissions)} ·{' '}
-                          {i.privileged ? 'Privileged' : 'Restricted'}
-                        </p>
-                        <p>
-                          MFA {i.mfa == null ? 'unknown' : i.mfa ? 'enabled' : 'disabled'} · Last used{' '}
-                          {i.lastUsedDays ?? 'unknown'} days ago · Age {i.ageDays ?? 'unknown'} days · Expires
-                          in {i.expiresDays ?? 'unknown'} days
-                        </p>
-                        {i.expiresDays != null && i.expiresDays <= o.policy.policy.expiryDays && (
-                          <Badge tone="warning">Expiration warning · Review rotation</Badge>
-                        )}
-                      </div>
-                    ))}
-                  </section>
+                  {account.provider === 'mock' && (
+                    <section className={panel + ' space-y-3'}>
+                      <h2 className="font-semibold">Simulated identities and roles</h2>
+                      <p className={muted}>
+                        Mock metadata describes reported grants only. Effective permissions may differ.
+                      </p>
+                      {!r?.identities.length && <p>No identity evidence available.</p>}
+                      {r?.identities.map((i) => (
+                        <div key={i.name} className="space-y-1 border-t pt-3">
+                          <p>
+                            {i.name} · {i.role} · {pretty(i.permissions)} ·{' '}
+                            {i.privileged ? 'Privileged' : 'Restricted'}
+                          </p>
+                          <p>
+                            MFA {i.mfa == null ? 'unknown' : i.mfa ? 'enabled' : 'disabled'} · Last used{' '}
+                            {i.lastUsedDays ?? 'unknown'} days ago · Age {i.ageDays ?? 'unknown'} days ·
+                            Expires in {i.expiresDays ?? 'unknown'} days
+                          </p>
+                          {i.expiresDays != null && i.expiresDays <= o.policy.policy.expiryDays && (
+                            <Badge tone="warning">Expiration warning · Review rotation</Badge>
+                          )}
+                        </div>
+                      ))}
+                    </section>
+                  )}
                 </>
               )}
               {content && (

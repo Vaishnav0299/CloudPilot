@@ -1,0 +1,1 @@
+ALTER TABLE "security_runs" ADD COLUMN "provenance" jsonb;

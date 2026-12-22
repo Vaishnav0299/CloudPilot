@@ -19,3 +19,4 @@ export * from './finops.js';
 export * from './monitoring.js';
 export * from './telemetry.js';
 export * from './security.js';
+export * from './iac.js';

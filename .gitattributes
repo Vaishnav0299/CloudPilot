@@ -1,0 +1,2 @@
+# Drizzle compares SHA-256 of the exact SQL bytes on every platform.
+packages/db/drizzle/*.sql text eol=lf
