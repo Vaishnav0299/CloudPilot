@@ -9,6 +9,7 @@
     "dev": "tsx watch src/index.ts",
     "lint": "eslint -c ../../eslint.config.mjs . --max-warnings 0",
     "security:report": "tsx src/security-report.ts",
+    "iac": "tsx src/iac.ts",
     "security": "tsx src/security.ts",
     "monitoring": "tsx src/monitoring.ts",
     "billing": "tsx src/billing.ts",
