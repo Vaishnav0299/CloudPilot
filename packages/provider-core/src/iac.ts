@@ -36,6 +36,8 @@ export interface IacPlanContext {
   // Opaque reference only; live executors in Phase 7.2+ resolve short-lived tokens from OpenBao.
   credentialRef: string;
   variables: IacVariables;
+  /** Decrypted current state, or null when the stack verifiably has none. Sensitive: never log it. */
+  currentState: { content: string; serial: number; lineage: string } | null;
   signal: AbortSignal;
 }
 
@@ -46,9 +48,8 @@ export interface IacPlanResult {
   exitCode?: number;
   errorCode?: string;
   durationMs: number;
-  stateSerial?: number;
-  stateLineage?: string;
-  stateChecksum?: string;
+  /** New state JSON to save, if the run produced any. The worker validates and encrypts it. */
+  newState?: string;
 }
 
 export interface IacExecutor {

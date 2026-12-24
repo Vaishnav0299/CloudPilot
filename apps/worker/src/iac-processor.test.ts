@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   and,
@@ -8,8 +8,11 @@ import {
   createIacStack,
   eq,
   iacExecutionLogs,
+  iacDriftReports,
   iacPlanRuns,
+  iacPolicyEvaluations,
   iacStateMetadata,
+  PostgresEncryptedStateBackend,
   managementTransaction,
   requestIacPlan,
   workspaces,
@@ -25,6 +28,7 @@ import { executeIacPlan, scanIacPlans } from './iac-processor.js';
 describe('IaC plan-only worker processor', () => {
   let db: Database;
   let close: () => Promise<void>;
+  let stateStore: PostgresEncryptedStateBackend;
   const mockCloud = new MockCloudProvider();
   const registry = new IacExecutorRegistry();
   registry.register(new MockIacExecutor('terraform'));
@@ -33,6 +37,7 @@ describe('IaC plan-only worker processor', () => {
   const testUserId = 'iac-test-user';
   beforeAll(async () => {
     ({ db, close } = await createTestDatabase());
+    stateStore = new PostgresEncryptedStateBackend(db, 'k1', { k1: randomBytes(32) });
     await db
       .insert(user)
       .values({ id: testUserId, name: 'IaC Tester', email: 'iac-tester@example.test' });
@@ -114,9 +119,9 @@ describe('IaC plan-only worker processor', () => {
         ),
       );
       const job = makeJob(run);
-      await executeIacPlan(db, job, registry);
+      await executeIacPlan(db, job, registry, { stateStore });
       // Duplicate delivery must be ignored cleanly.
-      await executeIacPlan(db, job, registry);
+      await executeIacPlan(db, job, registry, { stateStore });
 
       const [saved] = await db.select().from(iacPlanRuns).where(eq(iacPlanRuns.id, run.id));
       expect(saved?.state).toBe('succeeded');
@@ -150,7 +155,7 @@ describe('IaC plan-only worker processor', () => {
         'corr-leak',
       ),
     );
-    await executeIacPlan(db, makeJob(run), registry);
+    await executeIacPlan(db, makeJob(run), registry, { stateStore });
 
     const logs = await db
       .select()
@@ -176,7 +181,11 @@ describe('IaC plan-only worker processor', () => {
       ),
     );
 
-    const execution = executeIacPlan(db, makeJob(run), registry, { cancelPollMs: 30, timeoutMs: 5000 });
+    const execution = executeIacPlan(db, makeJob(run), registry, {
+      stateStore,
+      cancelPollMs: 30,
+      timeoutMs: 5000,
+    });
     await new Promise((r) => setTimeout(r, 120));
     await managementTransaction(db, workspaceId, (tx) =>
       cancelIacPlan(tx, workspaceId, run.id, testUserId, 'operator'),
@@ -207,7 +216,7 @@ describe('IaC plan-only worker processor', () => {
       ),
     );
 
-    await executeIacPlan(db, { ...makeJob(run), accountId: other.accountId }, registry);
+    await executeIacPlan(db, { ...makeJob(run), accountId: other.accountId }, registry, { stateStore });
     const [failed] = await db.select().from(iacPlanRuns).where(eq(iacPlanRuns.id, run.id));
     expect(failed?.state).toBe('failed');
     expect(failed?.errorCode).toBe('JOB_MISMATCH');
@@ -227,7 +236,7 @@ describe('IaC plan-only worker processor', () => {
       .update(cloudAccounts)
       .set({ credentialVersion: 2 })
       .where(and(eq(cloudAccounts.workspaceId, workspaceId), eq(cloudAccounts.id, stack.accountId)));
-    await executeIacPlan(db, makeJob(run2), registry);
+    await executeIacPlan(db, makeJob(run2), registry, { stateStore });
     const [rotated] = await db.select().from(iacPlanRuns).where(eq(iacPlanRuns.id, run2.id));
     expect(rotated?.state).toBe('failed');
     expect(rotated?.errorCode).toBe('CREDENTIAL_ROTATED');
@@ -261,16 +270,53 @@ describe('IaC plan-only worker processor', () => {
       published.push(job);
     });
     expect(published.some((j) => j.runId === run.id && j.mode === 'plan')).toBe(true);
-    expect(Object.keys(published[0]!).sort()).toEqual([
-      'accountId',
-      'correlationId',
-      'credentialVersion',
-      'engine',
-      'mode',
-      'runId',
-      'stackId',
-      'workspaceId',
-    ]);
+      expect(Object.keys(published[0]!).sort()).toEqual([
+        'accountId',
+        'correlationId',
+        'credentialVersion',
+        'engine',
+        'mode',
+        'runId',
+        'stackId',
+        'workspaceId',
+      ]);
+  });
+
+  it('persists policy evaluation, drift report, and encrypted state version on succeeded drift checks', async () => {
+    const { workspaceId, accountId, stack } = await seed('terraform');
+    const run = await managementTransaction(db, workspaceId, (tx) =>
+      requestIacPlan(
+        tx,
+        workspaceId,
+        stack.id,
+        { trigger: 'drift_check', mode: 'plan', variables: { scenario: 'destructive_warning' } },
+        testUserId,
+        'operator',
+        'corr-phase72',
+      ),
+    );
+    await executeIacPlan(db, makeJob(run), registry, { stateStore });
+
+    const [policyEval] = await db
+      .select()
+      .from(iacPolicyEvaluations)
+      .where(eq(iacPolicyEvaluations.runId, run.id));
+    expect(policyEval?.passed).toBe(false);
+    expect(policyEval?.blockingCount).toBe(1);
+
+    const [drift] = await db
+      .select()
+      .from(iacDriftReports)
+      .where(eq(iacDriftReports.runId, run.id));
+    expect(drift?.status).toBe('missing');
+    expect(drift?.severity).toBe('high');
+
+    const scope = { workspaceId, accountId, stackId: stack.id };
+    expect(JSON.parse(await stateStore.getVersion(scope, 1))).toMatchObject({
+      version: 4,
+      serial: 1,
+      resources: [],
+    });
   });
 });
 

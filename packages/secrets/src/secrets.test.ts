@@ -1,6 +1,13 @@
 import { AppError } from '@cloudpilot/shared';
 import { describe, expect, it } from 'vitest';
-import { InMemorySecretStore, OpenBaoSecretStore, buildSecretRef, parseSecretRef } from './index.js';
+import {
+  InMemorySecretStore,
+  OpenBaoSecretStore,
+  assertIacPlanSecretRef,
+  buildSecretRef,
+  iacPlanRef,
+  parseSecretRef,
+} from './index.js';
 
 describe('secret reference and secret store', () => {
   it('builds and parses opaque OpenBao secret references safely', () => {
@@ -200,5 +207,48 @@ describe('secret reference and secret store', () => {
       ready: false,
       tlsEnabled: false,
     });
+  });
+
+  it('builds, parses, and enforces tenant isolation on iac-plan secret references', () => {
+    const ref = iacPlanRef('ws_1', 'acc_2');
+    expect(ref).toBe('openbao://secret/iac-plan/ws_1/accounts/acc_2');
+    expect(parseSecretRef(ref)).toEqual({
+      scheme: 'openbao',
+      mount: 'secret',
+      workspaceId: 'ws_1',
+      accountId: 'acc_2',
+      keyPath: 'iac-plan/ws_1/accounts/acc_2',
+    });
+    expect(() =>
+      assertIacPlanSecretRef({ workspaceId: 'ws_1', id: 'acc_2', secretRef: ref }),
+    ).not.toThrow();
+    expect(() =>
+      assertIacPlanSecretRef({ workspaceId: 'ws_other', id: 'acc_2', secretRef: ref }),
+    ).toThrow();
+    expect(() =>
+      assertIacPlanSecretRef({
+        workspaceId: 'ws_1',
+        id: 'acc_2',
+        secretRef: buildSecretRef({ workspaceId: 'ws_1', accountId: 'acc_2' }),
+      }),
+    ).toThrow();
+    expect(() => iacPlanRef('../admin', 'acc_2')).toThrow();
+  });
+
+  it('enforces cloudpilot-iac-plan policy binding when configured', async () => {
+    const store = new OpenBaoSecretStore({
+      address: 'https://127.0.0.1:8202',
+      token: 'scoped-iac-token',
+      expectedPolicy: 'cloudpilot-iac-plan',
+      securityMode: 'hardened',
+      fetchFn: async (url) =>
+        Response.json(
+          String(url).includes('/sys/health')
+            ? { initialized: true, sealed: false }
+            : { data: { policies: ['default', 'cloudpilot-iac-plan'] } },
+        ),
+    });
+    await expect(store.assertRuntimePolicy()).resolves.toBeUndefined();
+    await expect(store.getRealProviderReadiness()).resolves.toMatchObject({ ready: true });
   });
 });
