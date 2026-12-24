@@ -171,19 +171,25 @@ export class MockIacExecutor implements IacExecutor {
       .update(`${ctx.workspaceId}:${ctx.accountId}:${ctx.stackId}`)
       .digest('hex')
       .slice(0, 32);
-    const stateChecksum = createHash('sha256')
-      .update(`${lineage}:${summary.digest}`)
-      .digest('hex');
-
     return {
       status: 'succeeded',
       summary,
       logs: sanitizeIacLogs(logs),
       exitCode: summary.hasChanges ? 2 : 0,
       durationMs: Date.now() - started,
-      stateSerial: 1,
-      stateLineage: lineage,
-      stateChecksum,
+      // A plan never changes existing state; the simulator only creates a first, empty version.
+      ...(ctx.currentState
+        ? {}
+        : {
+            newState: JSON.stringify({
+              version: 4,
+              terraform_version: ctx.engineVersion,
+              serial: 1,
+              lineage,
+              outputs: {},
+              resources: [],
+            }),
+          }),
     };
   }
 }

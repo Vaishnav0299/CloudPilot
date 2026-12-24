@@ -258,4 +258,21 @@ For the monitoring test set `$env:TEST_MONITORING = 'true'` on the disposable AP
 
 To include security, start `pnpm security` on the same disposable PostgreSQL and Redis, and set `$env:TEST_SECURITY = 'true'` in the guarded Playwright shell. Optionally set `PHASE6_EVIDENCE` to an absolute directory. Existing test flags and the matching `CLOUDPILOT_E2E_ID` are still required for the full suite.
 
+To include IaC, start `pnpm iac` with a state keyring (see below) on the same disposable PostgreSQL and Redis, and set `$env:TEST_IAC = 'true'` in the Playwright shell.
+
+### IaC state keyring
+
+The IaC worker refuses every plan until `IAC_STATE_KEYRING_FILE` points to a keyring file. Keep the file out of the repository and readable only by the worker. Losing a key makes the state encrypted with it unreadable.
+
+```json
+{ "active": "k1", "keys": { "k1": "<base64 of 32 random bytes>" } }
+```
+
+- **Rotate:** add the new key, make it `active`, keep the old key, and restart the worker. It re-encrypts up to 25 versions every 30 seconds. Remove the old key only when no row in `iac_state_versions` has its `key_id`.
+- **Import existing state:** `pnpm --filter @cloudpilot/worker iac:import-state --workspace <id> --account <id> --stack <id> --file -` reads state JSON from standard input. Do this before the first plan of a stack that already has infrastructure, or its resources are shown as new.
+
+### Database tests on PostgreSQL 17
+
+Set `CLOUDPILOT_TEST_PG_URL` to a disposable server on `127.0.0.1`. The `db`, `worker` and `api` tests then use it instead of the embedded database, and the migration chain tests run. Each test file creates and drops its own database.
+
 The [CI workflow](../.github/workflows/ci.yml) shows the test services and commands for a clean runner. The OpenBao verification script restarts the hardened service. Run it only in an isolated environment or an authorized maintenance window.

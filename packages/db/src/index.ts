@@ -20,3 +20,4 @@ export * from './monitoring.js';
 export * from './telemetry.js';
 export * from './security.js';
 export * from './iac.js';
+export * from './iac-state-store.js';

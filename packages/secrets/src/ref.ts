@@ -58,7 +58,7 @@ export function parseSecretRef(secretRef: string): ParsedSecretRef {
   if (
     !SAFE_SEGMENT.test(mount) ||
     parts.length !== 4 ||
-    (parts[0] !== 'workspaces' && parts[0] !== 'management') ||
+    (parts[0] !== 'workspaces' && parts[0] !== 'management' && parts[0] !== 'iac-plan') ||
     parts[2] !== 'accounts' ||
     !parts[1] ||
     !parts[3] ||
@@ -103,4 +103,24 @@ export function assertAccountSecretRef(account: {
 
 export function managementRef(workspaceId: string, accountId: string): string {
   return buildSecretRef({ workspaceId, accountId }).replace('/workspaces/', '/management/');
+}
+
+export function iacPlanRef(workspaceId: string, accountId: string, mount = 'secret'): string {
+  return buildSecretRef({ mount, workspaceId, accountId }).replace('/workspaces/', '/iac-plan/');
+}
+
+export function assertIacPlanSecretRef(account: {
+  id: string;
+  workspaceId: string;
+  secretRef: string;
+}): void {
+  const ref = parseSecretRef(account.secretRef);
+  const expected = iacPlanRef(account.workspaceId, account.id, ref.mount);
+  if (account.secretRef !== expected) {
+    throw new AppError({
+      code: 'SECRET_PERMISSION_DENIED',
+      statusCode: 403,
+      message: 'IaC plan credential reference does not belong to this workspace account',
+    });
+  }
 }

@@ -63,13 +63,22 @@ export const securityPages = {
   credentials: 'Credential Security',
 };
 export type SecuritySection = keyof typeof securityPages;
-export type NavSection = SecuritySection | MonitoringSection | FinanceSection | keyof typeof areas | ManagementSection | 'overview' | 'infrastructure' | 'settings' | 'resources' | 'accounts' | 'sync-runs' | 'audit-logs' | 'members';
+export const iacPages = {
+  iac: 'IaC Overview',
+  iacStacks: 'IaC Stacks',
+  iacPlans: 'Plan Execution',
+  iacDrift: 'Drift Management',
+  iacPolicies: 'IaC Policies',
+  iacApprovals: 'IaC Approvals',
+};
+export type IacSection = keyof typeof iacPages;
+export type NavSection = IacSection | SecuritySection | MonitoringSection | FinanceSection | keyof typeof areas | ManagementSection | 'overview' | 'infrastructure' | 'settings' | 'resources' | 'accounts' | 'sync-runs' | 'audit-logs' | 'members';
 
 const NAV_ITEMS: Array<{
   id: NavSection;
   label: string;
   disabled?: boolean;
-  group: 'Security and Compliance' | 'Monitoring' | 'FinOps' | 'Inventory' | 'Services' | 'Management' | 'Operations' | 'Workspace';
+  group: 'IaC' | 'Security and Compliance' | 'Monitoring' | 'FinOps' | 'Inventory' | 'Services' | 'Management' | 'Operations' | 'Workspace';
   icon: typeof Layers;
 }> = [
   { id: 'overview', label: 'Overview', group: 'Inventory', icon: LayoutDashboard },
@@ -82,6 +91,12 @@ const NAV_ITEMS: Array<{
   { id: 'networking', label: areas.networking, group: 'Services', icon: Cable },
   { id: 'dns', label: areas.dns, group: 'Services', icon: Globe },
   { id: 'applications', label: areas.applications, group: 'Services', icon: Boxes },
+  { id: 'iac', label: iacPages.iac, group: 'IaC', icon: Boxes },
+  { id: 'iacStacks', label: iacPages.iacStacks, group: 'IaC', icon: Layers },
+  { id: 'iacPlans', label: iacPages.iacPlans, group: 'IaC', icon: Activity },
+  { id: 'iacDrift', label: iacPages.iacDrift, group: 'IaC', icon: Network },
+  { id: 'iacPolicies', label: iacPages.iacPolicies, group: 'IaC', icon: ShieldCheck },
+  { id: 'iacApprovals', label: iacPages.iacApprovals, group: 'IaC', icon: ClipboardCheck },
   { id: 'security', label: securityPages.security, group: 'Security and Compliance', icon: ShieldCheck },
   { id: 'findings', label: securityPages.findings, group: 'Security and Compliance', icon: ClipboardCheck },
   { id: 'assessments', label: securityPages.assessments, group: 'Security and Compliance', icon: History },
@@ -189,6 +204,7 @@ export function ConsoleShell({
       'Services',
       'Monitoring',
       'Security and Compliance',
+      'IaC',
       'Operations',
       'Management',
       ...(activeWorkspace.role === 'viewer' ? [] : ['FinOps' as const]),

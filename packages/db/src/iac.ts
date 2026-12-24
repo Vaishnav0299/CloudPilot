@@ -14,12 +14,16 @@ import {
   auditLogs,
   cloudAccounts,
   iacApprovals,
+  iacDriftReports,
   iacExecutionLogs,
   iacPlanRuns,
+  iacPolicyEvaluations,
   iacStacks,
   iacStateMetadata,
+  notificationChannels,
 } from './schema.js';
-import type { Transaction } from './operations.js';
+import type { Database } from './client.js';
+import { managementTransaction, type Transaction } from './operations.js';
 
 export type IacStackRow = typeof iacStacks.$inferSelect;
 export type IacPlanRunRow = typeof iacPlanRuns.$inferSelect;
@@ -243,7 +247,6 @@ export async function releaseIacStateLock(
   workspaceId: string,
   stackId: string,
   runId: string,
-  updates?: { lineage?: string; serial?: number; checksumSha256?: string },
 ): Promise<void> {
   await tx
     .update(iacStateMetadata)
@@ -251,9 +254,6 @@ export async function releaseIacStateLock(
       lockedByRunId: null,
       lockedAt: null,
       updatedAt: new Date(),
-      ...(updates?.lineage ? { lineage: updates.lineage } : {}),
-      ...(updates?.serial !== undefined ? { serial: updates.serial } : {}),
-      ...(updates?.checksumSha256 ? { checksumSha256: updates.checksumSha256 } : {}),
     })
     .where(
       and(
@@ -330,15 +330,42 @@ export async function cancelIacPlan(
   return updated;
 }
 
+type IacApprovalRow = typeof iacApprovals.$inferSelect;
+
+/**
+ * Records an approval decision, failing closed unless the plan has a passing policy evaluation.
+ * Owns its transaction so a policy denial commits its audit record before the 409 is raised;
+ * throwing inside the transaction would roll that record back. For the same reason it refuses to
+ * run inside a caller's transaction, both in its type and at runtime.
+ */
 export async function recordIacApproval(
-  tx: Transaction,
+  db: Database & { rollback?: never },
   workspaceId: string,
   runId: string,
   input: IacApprovalDecisionInput,
   actorUserId: string,
   actorRole: string,
   now = new Date(),
-) {
+): Promise<IacApprovalRow> {
+  if ('rollback' in db) {
+    throw new Error('recordIacApproval must own its transaction so that denials stay audited');
+  }
+  const result = await managementTransaction(db, workspaceId, (tx) =>
+    decideIacApproval(tx, workspaceId, runId, input, actorUserId, actorRole, now),
+  );
+  if ('denied' in result) fail(result.denied, 409, 'CONFLICT');
+  return result.approval;
+}
+
+async function decideIacApproval(
+  tx: Transaction,
+  workspaceId: string,
+  runId: string,
+  input: IacApprovalDecisionInput,
+  actorUserId: string,
+  actorRole: string,
+  now: Date,
+): Promise<{ approval: IacApprovalRow } | { denied: string }> {
   const [run] = await tx.select().from(iacPlanRuns).where(iacRunKey(workspaceId, runId)).for('update');
   if (!run) fail('IaC plan run unavailable', 404, 'NOT_FOUND');
   if (run.state !== 'succeeded' || !run.planDigest) {
@@ -349,6 +376,33 @@ export async function recordIacApproval(
   }
   if (input.decision === 'approved' && run.requestedBy === actorUserId) {
     fail('Independent approver required: requester cannot approve their own plan', 403, 'FORBIDDEN');
+  }
+  if (input.decision === 'approved') {
+    const [policyEval] = await tx
+      .select()
+      .from(iacPolicyEvaluations)
+      .where(and(eq(iacPolicyEvaluations.workspaceId, workspaceId), eq(iacPolicyEvaluations.runId, run.id)));
+    if (!policyEval?.passed) {
+      await recordIacAudit(tx, {
+        workspaceId,
+        actorUserId,
+        actorRole,
+        action: policyEval ? 'approval.policy_blocked' : 'approval.policy_missing',
+        targetType: 'iac_approval',
+        targetId: run.id,
+        outcome: 'denied',
+        metadata: {
+          stackId: run.stackId,
+          blockingCount: policyEval?.blockingCount ?? null,
+          planDigest: run.planDigest,
+        },
+      });
+      return {
+        denied: policyEval
+          ? 'Approval blocked by failing policy-as-code checks'
+          : 'Approval blocked: plan has no policy evaluation; run a new plan',
+      };
+    }
   }
 
   const expiresAt = new Date(now.getTime() + input.expiresInHours * 3_600_000);
@@ -394,5 +448,102 @@ export async function recordIacApproval(
     },
   });
 
-  return approval;
+  if (!approval) fail('Failed to record IaC approval', 500, 'INTERNAL_ERROR');
+  return { approval };
+}
+
+export async function recordIacDrift(
+  tx: Transaction,
+  input: {
+    workspaceId: string;
+    accountId: string;
+    stackId: string;
+    runId: string;
+    status: string;
+    severity: string;
+    modifiedCount: number;
+    missingCount: number;
+    unmanagedCount: number;
+    planDigest: string;
+    summary: Record<string, unknown>;
+  },
+) {
+  await tx
+    .insert(iacDriftReports)
+    .values({
+      id: randomUUID(),
+      ...input,
+    })
+    .onConflictDoNothing();
+
+  if (input.status !== 'in_sync') {
+    await tx
+      .insert(notificationChannels)
+      .values({
+        id: 'iac-' + input.workspaceId,
+        workspaceId: input.workspaceId,
+        kind: 'in_app',
+        enabled: true,
+      })
+      .onConflictDoNothing();
+  }
+
+  await recordIacAudit(tx, {
+    workspaceId: input.workspaceId,
+    actorUserId: null,
+    actorRole: 'iac-worker',
+    action: input.status === 'in_sync' ? 'drift.in_sync' : 'drift.detected',
+    targetType: 'iac_plan_run',
+    targetId: input.runId,
+    outcome: 'success',
+    metadata: {
+      stackId: input.stackId,
+      status: input.status,
+      severity: input.severity,
+      modifiedCount: input.modifiedCount,
+      missingCount: input.missingCount,
+      unmanagedCount: input.unmanagedCount,
+      autoRemediated: false,
+    },
+  });
+}
+
+export async function recordIacPolicyEvaluation(
+  tx: Transaction,
+  input: {
+    workspaceId: string;
+    accountId: string;
+    stackId: string;
+    runId: string;
+    engine: string;
+    passed: boolean;
+    blockingCount: number;
+    warningCount: number;
+    skippedRules: string[];
+    violations: Array<Record<string, unknown>>;
+  },
+) {
+  await tx
+    .insert(iacPolicyEvaluations)
+    .values({
+      id: randomUUID(),
+      ...input,
+    })
+    .onConflictDoNothing();
+
+  await recordIacAudit(tx, {
+    workspaceId: input.workspaceId,
+    actorUserId: null,
+    actorRole: 'iac-worker',
+    action: input.passed ? 'policy.passed' : 'policy.blocked',
+    targetType: 'iac_plan_run',
+    targetId: input.runId,
+    outcome: input.passed ? 'success' : 'denied',
+    metadata: {
+      stackId: input.stackId,
+      engine: input.engine,
+      blockingCount: input.blockingCount,
+      warningCount: input.warningCount,
+    },
+  });
 }

@@ -28,7 +28,9 @@ describe('database schema invariants', () => {
     expect(accountCols).toContain('workspaceId');
     expect(accountCols).not.toContain('credentials');
     expect(accountCols).not.toContain('apiToken');
-    expect(Object.keys(schema).length).toBe(63);
+    expect(Object.keys(schema).length).toBe(67);
+    expect(Object.keys(schema.iacStateVersions)).toContain('ciphertext');
+    expect(Object.keys(schema.iacStateVersions)).not.toContain('plaintextState');
     expect(Object.keys(schema.iacStacks)).not.toContain('credentials');
     expect(Object.keys(schema.iacStateMetadata)).not.toContain('stateContent');
     expect(Object.keys(schema.iacStateMetadata)).toContain('stateRef');

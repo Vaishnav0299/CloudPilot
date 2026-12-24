@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudAccountsView } from '@/components/CloudAccountsView';
-import { ConsoleShell } from '@/components/ConsoleShell';
+import { ConsoleShell, iacPages } from '@/components/ConsoleShell';
 import {
   DisconnectedAccountBanner,
   EmptyPanel,
@@ -120,6 +120,11 @@ describe('CloudPilot UI states and console shell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Cloud Accounts' }));
     expect(onSelectSection).toHaveBeenCalledWith('accounts');
+
+    for (const [id, label] of Object.entries(iacPages)) {
+      fireEvent.click(screen.getByRole('button', { name: label }));
+      expect(onSelectSection).toHaveBeenLastCalledWith(id);
+    }
   });
 
   it('renders PartialSyncBanner and Cloudflare onboarding + service scope overview cleanly', async () => {

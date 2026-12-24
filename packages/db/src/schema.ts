@@ -716,7 +716,96 @@ export const iacApprovals = pgTable('iac_approvals', {
   unique('iac_approval_run').on(t.workspaceId, t.runId),
 ]).enableRLS();
 
+// Phase 7.2: encrypted state envelopes, sanitized drift reports, and policy-as-code evaluations.
+export const iacStateVersions = pgTable('iac_state_versions', {
+  ...scopedAccount(),
+  id: key(),
+  stackId: text('stack_id').notNull(),
+  runId: text('run_id'),
+  serial: integer('serial').notNull(),
+  lineage: text('lineage').notNull(),
+  schemaVersion: integer('schema_version').notNull().default(1),
+  keyId: text('key_id').notNull(),
+  iv: text('iv').notNull(),
+  authTag: text('auth_tag').notNull(),
+  ciphertext: text('ciphertext').notNull(),
+  aadHash: text('aad_hash').notNull(),
+  plaintextSha256: text('plaintext_sha256').notNull(),
+  ciphertextSha256: text('ciphertext_sha256').notNull(),
+  createdAt: created(),
+}, (t) => [
+  foreignKey({
+    columns: [t.workspaceId, t.accountId, t.stackId],
+    foreignColumns: [iacStacks.workspaceId, iacStacks.accountId, iacStacks.id],
+  }).onDelete('cascade'),
+  foreignKey({
+    columns: [t.workspaceId, t.stackId, t.runId],
+    foreignColumns: [iacPlanRuns.workspaceId, iacPlanRuns.stackId, iacPlanRuns.id],
+    // Retention: a run that saved state cannot be deleted on its own, only with its stack.
+    // `no action` rather than `restrict`, so a cascade that removes both is still allowed.
+  }).onDelete('no action'),
+  unique('iac_state_ver_serial').on(t.workspaceId, t.stackId, t.serial),
+  index('iac_state_ver_stack').on(t.workspaceId, t.stackId, t.createdAt),
+]).enableRLS();
+
+// Written only by the IaC worker, which alone holds state keys. Each row proves that a key still
+// decrypts its canary, so the API can report real backend health without any key material.
+export const iacStateKeys = pgTable('iac_state_keys', {
+  keyId: text('key_id').primaryKey(),
+  active: boolean('active').notNull(),
+  iv: text('iv').notNull(),
+  authTag: text('auth_tag').notNull(),
+  ciphertext: text('ciphertext').notNull(),
+  verified: boolean('verified').notNull(),
+  checkedAt: instant('checked_at').notNull(),
+  createdAt: created(),
+}).enableRLS();
+
+export const iacDriftReports = pgTable('iac_drift_reports', {
+  ...scopedAccount(),
+  id: key(),
+  stackId: text('stack_id').notNull(),
+  runId: text('run_id').notNull(),
+  status: text('status').notNull(),
+  severity: text('severity').notNull(),
+  modifiedCount: integer('modified_count').notNull().default(0),
+  missingCount: integer('missing_count').notNull().default(0),
+  unmanagedCount: integer('unmanaged_count').notNull().default(0),
+  planDigest: text('plan_digest').notNull(),
+  summary: jsonb('summary').$type<Record<string, unknown>>().notNull(),
+  detectedAt: created(),
+}, (t) => [
+  foreignKey({
+    columns: [t.workspaceId, t.stackId, t.runId],
+    foreignColumns: [iacPlanRuns.workspaceId, iacPlanRuns.stackId, iacPlanRuns.id],
+  }).onDelete('cascade'),
+  unique('iac_drift_run').on(t.workspaceId, t.runId),
+  index('iac_drift_stack').on(t.workspaceId, t.stackId, t.detectedAt),
+]).enableRLS();
+
+export const iacPolicyEvaluations = pgTable('iac_policy_evaluations', {
+  ...scopedAccount(),
+  id: key(),
+  stackId: text('stack_id').notNull(),
+  runId: text('run_id').notNull(),
+  engine: text('engine').notNull(),
+  passed: boolean('passed').notNull(),
+  blockingCount: integer('blocking_count').notNull().default(0),
+  warningCount: integer('warning_count').notNull().default(0),
+  skippedRules: jsonb('skipped_rules').$type<string[]>().notNull().default([]),
+  violations: jsonb('violations').$type<Array<Record<string, unknown>>>().notNull().default([]),
+  evaluatedAt: created(),
+}, (t) => [
+  foreignKey({
+    columns: [t.workspaceId, t.stackId, t.runId],
+    foreignColumns: [iacPlanRuns.workspaceId, iacPlanRuns.stackId, iacPlanRuns.id],
+  }).onDelete('cascade'),
+  unique('iac_policy_run').on(t.workspaceId, t.runId),
+  index('iac_policy_stack').on(t.workspaceId, t.stackId, t.evaluatedAt),
+]).enableRLS();
+
 export const schema = {
+  iacStateKeys, iacStateVersions, iacDriftReports, iacPolicyEvaluations,
   iacStacks, iacStateMetadata, iacPlanRuns, iacExecutionLogs, iacApprovals,
   securityRulesTable,securityPolicies,securitySources,securityRuns,securityControls,securityFindings,securityEvents,securityExceptions,
   monitoringSources,monitoringTargets,monitoringRuns,uptimeMonitors,uptimeResults,alertRules,alertInstances,monitoringNotifications,maintenanceWindows,

@@ -4,6 +4,7 @@ import {
   and,
   asc,
   cloudAccounts,
+  IacStateError,
   eq,
   iacExecutionLogs,
   iacPlanRuns,
@@ -13,12 +14,18 @@ import {
   lt,
   managementTransaction,
   recordIacAudit,
+  recordIacDrift,
+  recordIacPolicyEvaluation,
   releaseIacStateLock,
   type Database,
   type IacPlanRunRow,
+  type IacStateDocument,
+  type PostgresEncryptedStateBackend,
   type Transaction,
 } from '@cloudpilot/db';
 import {
+  classifyDrift,
+  evaluateIacPolicy,
   sanitizeIacLogs,
   type IacExecutorRegistry,
   type IacPlanResult,
@@ -34,6 +41,7 @@ import {
 export const IAC_PLAN_QUEUE_NAME = 'iac-plans';
 const MAX_ATTEMPTS = 3;
 const STALE_CLAIM_MS = 60_000;
+const HEARTBEAT_MS = 10_000;
 
 async function failRun(
   tx: Transaction,
@@ -180,7 +188,13 @@ export async function executeIacPlan(
   db: Database,
   rawJob: unknown,
   registry: IacExecutorRegistry,
-  options: { timeoutMs?: number; cancelPollMs?: number } = {},
+  options: {
+    timeoutMs?: number;
+    cancelPollMs?: number;
+    /** Without it every plan is refused: planning without the real state would be misleading. */
+    stateStore?: PostgresEncryptedStateBackend;
+    heartbeatMs?: number;
+  } = {},
 ): Promise<void> {
   const job = iacPlanJobSchema.parse(rawJob);
   const timeoutMs = options.timeoutMs ?? 30_000;
@@ -253,9 +267,26 @@ export async function executeIacPlan(
       return undefined;
     }
 
+    if (stack.stateBackend !== 'pg_encrypted') {
+      await failRun(tx, run, 'STATE_BACKEND_UNSUPPORTED', 'Only the encrypted state backend is supported');
+      return undefined;
+    }
+    if (!options.stateStore) {
+      await failRun(tx, run, 'STATE_BACKEND_UNCONFIGURED', 'Encrypted state backend is not configured');
+      return undefined;
+    }
+
     const locked = await acquireIacStateLock(tx, run.workspaceId, run.stackId, run.id);
     if (!locked) {
       await failRun(tx, run, 'STATE_LOCKED', 'Stack state is currently locked by another run');
+      return undefined;
+    }
+    let currentState: IacStateDocument | null;
+    try {
+      currentState = await options.stateStore.readCurrent(tx, run, run.id);
+    } catch (error) {
+      if (!(error instanceof IacStateError)) throw error;
+      await failRun(tx, run, error.code, error.message);
       return undefined;
     }
 
@@ -271,12 +302,12 @@ export async function executeIacPlan(
       })
       .where(iacRunKey(run.workspaceId, run.id));
 
-    return { run, stack, account, executor };
+    return { run, stack, account, executor, currentState, stateStore: options.stateStore };
   });
 
   if (!claimed) return;
 
-  const { run, stack, account, executor } = claimed;
+  const { run, stack, account, executor, currentState, stateStore } = claimed;
   const controller = new AbortController();
   let timedOut = false;
 
@@ -297,6 +328,15 @@ export async function executeIacPlan(
       .catch(() => {});
   }, cancelPollMs);
 
+  // Keeps a long plan from looking abandoned. Fenced on the claim, so a replaced worker cannot do it.
+  const heartbeatTimer = setInterval(() => {
+    void db
+      .update(iacPlanRuns)
+      .set({ heartbeat: new Date() })
+      .where(and(iacRunKey(run.workspaceId, run.id), eq(iacPlanRuns.claim, claim)))
+      .catch(() => {});
+  }, options.heartbeatMs ?? HEARTBEAT_MS);
+
   let result: IacPlanResult;
   const execStart = Date.now();
   try {
@@ -313,6 +353,7 @@ export async function executeIacPlan(
       credentialVersion: run.credentialVersion,
       credentialRef: account.secretRef,
       variables: run.variables,
+      currentState,
       signal: controller.signal,
     });
   } catch (error) {
@@ -335,6 +376,7 @@ export async function executeIacPlan(
   } finally {
     clearTimeout(timeoutTimer);
     clearInterval(pollTimer);
+    clearInterval(heartbeatTimer);
   }
 
   await managementTransaction(db, run.workspaceId, async (tx) => {
@@ -347,14 +389,35 @@ export async function executeIacPlan(
     if (!current || current.state !== 'running' || current.claim !== claim) return;
 
     const now = new Date();
-    const safeLogs = sanitizeIacLogs(result.logs);
-    const finalStatus =
+    let safeLogs = sanitizeIacLogs(result.logs);
+    let finalStatus =
       timedOut ? 'failed' : current.cancelRequestedAt ? 'cancelled' : result.status;
-    const errorCode = timedOut
+    let errorCode = timedOut
       ? 'TIMEOUT'
       : finalStatus === 'cancelled'
         ? 'CANCELLED'
         : result.errorCode ?? null;
+
+    // State is saved with the plan result in one transaction: both are recorded, or neither is.
+    if (finalStatus === 'succeeded' && result.newState !== undefined) {
+      try {
+        await stateStore.saveFromRun(tx, run, run.id, result.newState);
+      } catch (error) {
+        if (!(error instanceof IacStateError)) throw error;
+        finalStatus = 'failed';
+        errorCode = error.code;
+        safeLogs = sanitizeIacLogs([
+          ...result.logs,
+          {
+            seq: result.logs.length + 1,
+            level: 'error',
+            stage: 'plan',
+            message: error.message,
+            timestamp: now.toISOString(),
+          },
+        ]);
+      }
+    }
 
     if (safeLogs.length) {
       await tx
@@ -389,19 +452,43 @@ export async function executeIacPlan(
       })
       .where(iacRunKey(run.workspaceId, run.id));
 
-    await releaseIacStateLock(
-      tx,
-      run.workspaceId,
-      run.stackId,
-      run.id,
-      finalStatus === 'succeeded'
-        ? {
-            lineage: result.stateLineage,
-            serial: result.stateSerial,
-            checksumSha256: result.stateChecksum,
-          }
-        : undefined,
-    );
+    await releaseIacStateLock(tx, run.workspaceId, run.stackId, run.id);
+
+    if (finalStatus === 'succeeded' && result.summary) {
+      const policy = evaluateIacPolicy({
+        environment: stack.environment,
+        summary: result.summary,
+      });
+      await recordIacPolicyEvaluation(tx, {
+        workspaceId: run.workspaceId,
+        accountId: run.accountId,
+        stackId: run.stackId,
+        runId: run.id,
+        engine: policy.engine,
+        passed: policy.passed,
+        blockingCount: policy.blockingCount,
+        warningCount: policy.warningCount,
+        skippedRules: policy.skippedRules,
+        violations: policy.violations.map((v) => ({ ...v })),
+      });
+
+      if (run.trigger === 'drift_check') {
+        const drift = classifyDrift({ summary: result.summary });
+        await recordIacDrift(tx, {
+          workspaceId: run.workspaceId,
+          accountId: run.accountId,
+          stackId: run.stackId,
+          runId: run.id,
+          status: drift.status,
+          severity: drift.severity,
+          modifiedCount: drift.modifiedCount,
+          missingCount: drift.missingCount,
+          unmanagedCount: drift.unmanagedCount,
+          planDigest: drift.planDigest,
+          summary: { ...drift },
+        });
+      }
+    }
 
     await recordIacAudit(tx, {
       workspaceId: run.workspaceId,

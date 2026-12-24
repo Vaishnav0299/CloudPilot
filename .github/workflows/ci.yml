@@ -38,6 +38,159 @@ jobs:
       - name: Run unit and integration tests
         run: pnpm test
 
+      - name: Test IaC egress proxy
+        run: node --test infra/iac-egress-proxy/proxy.test.mjs
+
+  postgres17:
+    name: Migrations and Database Suites on PostgreSQL 17
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: cloudpilot_test
+          POSTGRES_PASSWORD: cloudpilot_dev_password
+          POSTGRES_DB: cloudpilot_test
+        ports:
+          - '127.0.0.1:5433:5432'
+        options: >-
+          --health-cmd="pg_isready -U cloudpilot_test -d cloudpilot_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      CLOUDPILOT_TEST_PG_URL: postgresql://cloudpilot_test:cloudpilot_dev_password@127.0.0.1:5433/cloudpilot_test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages and apps
+        run: pnpm build
+
+      # Includes the migration chain, an upgrade with data, and an interrupted migration.
+      - name: Database package on PostgreSQL 17
+        run: pnpm --filter @cloudpilot/db test
+
+      - name: Worker on PostgreSQL 17
+        run: pnpm --filter @cloudpilot/worker test
+
+      - name: API on PostgreSQL 17
+        run: pnpm --filter @cloudpilot/api test
+
+  iac-runner:
+    name: IaC Runner in Real Containers
+    runs-on: ubuntu-latest
+    env:
+      TERRAFORM_IMAGE: hashicorp/terraform@sha256:18f9986038bbaf02cf49db9c09261c778161c51dcc7fb7e355ae8938459428cd
+      PROVIDERS: /var/lib/cloudpilot/iac-providers/terraform
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared package
+        run: pnpm --filter @cloudpilot/shared build
+
+      - name: Prepare the read-only provider mirror
+        run: |
+          sudo mkdir -p "$PROVIDERS" /var/lib/cloudpilot/iac-ro
+          sudo chown -R "$USER" /var/lib/cloudpilot
+          docker run --rm --user "$(id -u)" -v "$PWD/packages/provider-core/test-fixtures/iac-workspace/stacks/live:/stack:ro" \
+            -v "$RUNNER_TEMP:/out" -w /stack "$TERRAFORM_IMAGE" providers mirror -platform=linux_amd64 /out/mirror
+          dir="$PROVIDERS/registry.terraform.io/hashicorp/local/2.5.3/linux_amd64"
+          mkdir -p "$dir"
+          unzip -q "$RUNNER_TEMP"/mirror/registry.terraform.io/hashicorp/local/*.zip -d "$dir"
+
+      - name: Plan real stacks in hardened containers
+        env:
+          CLOUDPILOT_IAC_LIVE: docker
+        run: |
+          export CLOUDPILOT_IAC_VERIFIED_IMAGES="{\"terraform\":{\"1.9.8\":\"$TERRAFORM_IMAGE\"}}"
+          pnpm --filter @cloudpilot/provider-core exec vitest run src/iac-runner-live.test.ts
+
+      - name: Verify controlled egress
+        run: |
+          docker network create --internal cloudpilot-iac-egress
+          docker run -d --name egress-proxy -e EGRESS_ALLOWED_HOSTS=releases.hashicorp.com \
+            -v "$PWD/infra/iac-egress-proxy/proxy.mjs:/proxy.mjs:ro" node:22-alpine node /proxy.mjs
+          docker network connect cloudpilot-iac-egress egress-proxy
+          docker pull -q curlimages/curl:8.11.1
+          sleep 2
+          fetch() { docker run --rm --network cloudpilot-iac-egress curlimages/curl:8.11.1 -fsS -m 15 -o /dev/null "$@"; }
+          fetch -x http://egress-proxy:3128 https://releases.hashicorp.com/terraform/index.json
+          if fetch -x http://egress-proxy:3128 https://example.com/; then echo "Host outside the list was reachable"; exit 1; fi
+          if fetch https://releases.hashicorp.com/terraform/index.json; then echo "The proxy could be bypassed"; exit 1; fi
+          docker logs egress-proxy
+
+  opa-policy:
+    name: OPA Policy Tests and TypeScript Parity
+    runs-on: ubuntu-latest
+    env:
+      OPA_VERSION: v1.23.3
+      OPA_SHA256: eb9f15fa31dcef64b0becae753dbd3e27ec6fe7641748614d4ea7903af50bd1c
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned OPA
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/opa" "https://github.com/open-policy-agent/opa/releases/download/${OPA_VERSION}/opa_linux_amd64_static"
+          echo "${OPA_SHA256}  $RUNNER_TEMP/opa" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/opa"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Check and test Rego policies
+        run: |
+          opa check --strict infra/opa
+          opa test infra/opa -v
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared package
+        run: pnpm --filter @cloudpilot/shared build
+
+      - name: Compare live OPA decisions with TypeScript
+        env:
+          CLOUDPILOT_OPA_TEST_URL: http://127.0.0.1:8181/v1/data/cloudpilot/iac
+        run: |
+          opa run --server --addr 127.0.0.1:8181 --log-level error infra/opa/iac_plan.rego &
+          trap "kill $!" EXIT
+          curl -fsS --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:8181/health
+          pnpm --filter @cloudpilot/provider-core exec vitest run src/iac-policy-parity.test.ts
+
   e2e:
     name: Playwright End-to-End Smoke
     needs: verify
@@ -79,6 +232,7 @@ jobs:
       TEST_FINOPS: 'true'
       TEST_MONITORING: 'true'
       TEST_SECURITY: 'true'
+      TEST_IAC: 'true'
       CLOUDPILOT_E2E_ID: ci-${{ github.run_id }}-${{ github.run_attempt }}
       BETTER_AUTH_SECRET: ci-only-better-auth-secret-32chars
       BETTER_AUTH_URL: http://127.0.0.1:3001
@@ -136,9 +290,12 @@ jobs:
           MONITORING_PID=$!
           node apps/worker/dist/security.js &
           SECURITY_PID=$!
+          node -e "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ active: 'ci', keys: { ci: require('node:crypto').randomBytes(32).toString('base64') } }), { mode: 0o600 })" "$RUNNER_TEMP/iac-keyring.json"
+          IAC_STATE_KEYRING_FILE="$RUNNER_TEMP/iac-keyring.json" node apps/worker/dist/iac.js &
+          IAC_PID=$!
           pnpm --filter @cloudpilot/web dev &
           WEB_PID=$!
-          trap "kill $API_PID $WORKER_PID $OPS_PID $BILLING_PID $MONITORING_PID $SECURITY_PID $WEB_PID 2>/dev/null || true" EXIT
+          trap "kill $API_PID $WORKER_PID $OPS_PID $BILLING_PID $MONITORING_PID $SECURITY_PID $IAC_PID $WEB_PID 2>/dev/null || true" EXIT
 
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:3001/health >/dev/null && curl -sf http://127.0.0.1:5173 >/dev/null; then

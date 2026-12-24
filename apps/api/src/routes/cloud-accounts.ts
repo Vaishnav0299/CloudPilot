@@ -1,4 +1,4 @@
-import { accountCredentialRefs, resourceLocks } from '@cloudpilot/db';
+import { accountCredentialRefs, iacStateMetadata, iacStateVersions, resourceLocks } from '@cloudpilot/db';
 import { managementRef } from '@cloudpilot/secrets';
 import { createHash, randomUUID } from 'node:crypto';
 import { and, count, desc, eq, inArray, isNull, cloudAccounts, cloudResources, syncRuns } from '@cloudpilot/db';
@@ -860,6 +860,13 @@ export function createCloudAccountsRouter(deps: AppDeps): Hono<AppEnv> {
         const [locked] = await tx.select().from(resourceLocks).where(and(
           eq(resourceLocks.workspaceId, ws.workspaceId), eq(resourceLocks.accountId, accountId)));
         if (locked) throw new AppError({ code: 'CONFLICT', statusCode: 409, message: 'Resolve the pending operation before disconnecting.' });
+        // Deleting the account would also delete its stacks and their state history. State writers lock
+        // the metadata row first, so holding it here means none can slip in after this check.
+        await tx.select({ id: iacStateMetadata.stackId }).from(iacStateMetadata).where(and(
+          eq(iacStateMetadata.workspaceId, ws.workspaceId), eq(iacStateMetadata.accountId, accountId))).for('update');
+        const [state] = await tx.select({ id: iacStateVersions.id }).from(iacStateVersions).where(and(
+          eq(iacStateVersions.workspaceId, ws.workspaceId), eq(iacStateVersions.accountId, accountId))).limit(1);
+        if (state) throw new AppError({ code: 'CONFLICT', statusCode: 409, message: 'This account has IaC state history, which disconnecting would delete.' });
         const [access] = await tx.select().from(accountCredentialRefs).where(and(
           eq(accountCredentialRefs.workspaceId, ws.workspaceId), eq(accountCredentialRefs.accountId, accountId)));
         if (access?.secretRef) {
