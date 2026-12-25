@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import {
   and,
@@ -6,6 +7,7 @@ import {
   auditLogs,
   cancelIacPlan,
   createIacStack,
+  decideIacStatePurge,
   desc,
   eq,
   iacApprovals,
@@ -17,21 +19,40 @@ import {
   iacStackKey,
   iacStacks,
   iacStateMetadata,
+  iacStateRetirements,
   iacStateVersions,
+  listIacSources,
   managementTransaction,
+  readIacPlanIdentity,
+  readIacRetentionPolicy,
   readIacStateHealth,
   recordIacApproval,
   recordIacAudit,
   requestIacPlan,
+  requestIacStatePurge,
+  saveIacPlanIdentity,
+  saveIacRetentionPolicy,
+  saveIacSource,
   sql,
 } from '@cloudpilot/db';
+import {
+  IAC_SOURCE_LIMITS,
+  IacSourceError,
+  assertStackSource,
+  readSourceArchive,
+  sourceDigest,
+} from '@cloudpilot/provider-core';
 import {
   AppError,
   IAC_ENGINES,
   IAC_ENVIRONMENTS,
   iacApprovalDecisionSchema,
   iacPlanFilterSchema,
+  iacPlanIdentitySchema,
   iacPlanRequestSchema,
+  iacPurgeDecisionSchema,
+  iacPurgeRequestSchema,
+  iacRetentionPolicySchema,
   iacStackCreateSchema,
   iacWorkingDirSchema,
 } from '@cloudpilot/shared';
@@ -371,6 +392,109 @@ export function createIacRouter(deps: AppDeps): Hono<AppEnv> {
       .orderBy(desc(iacStateVersions.serial))
       .limit(50);
     return c.json({ items });
+  });
+
+  router.get('/stacks/:stackId/sources', requireWorkspacePermission(deps, 'iac:read'), async (c) => {
+    const stackId = c.req.param('stackId') ?? '';
+    const [stack] = await db.select({ id: iacStacks.id }).from(iacStacks).where(iacStackKey(ws(c), stackId));
+    if (!stack) {
+      throw new AppError({ code: 'NOT_FOUND', statusCode: 404, message: 'IaC stack unavailable' });
+    }
+    return c.json({ items: await listIacSources(db, ws(c), stackId) });
+  });
+
+  // The body is the .tar.gz itself. The sender states its digest, so a damaged upload is refused.
+  router.post(
+    '/stacks/:stackId/sources',
+    requireWorkspacePermission(deps, 'iac:manage'),
+    bodyLimit({
+      maxSize: IAC_SOURCE_LIMITS.archiveBytes,
+      onError: () => {
+        throw new AppError({ code: 'VALIDATION_ERROR', statusCode: 413, message: 'Source archive is too large' });
+      },
+    }),
+    async (c) => {
+      const stackId = c.req.param('stackId') ?? '';
+      const [stack] = await db
+        .select({ workingDir: iacStacks.workingDir })
+        .from(iacStacks)
+        .where(iacStackKey(ws(c), stackId));
+      if (!stack) {
+        throw new AppError({ code: 'NOT_FOUND', statusCode: 404, message: 'IaC stack unavailable' });
+      }
+      const archive = Buffer.from(await c.req.arrayBuffer());
+      const sha256 = sourceDigest(archive);
+      if (c.req.header('X-Content-SHA256')?.toLowerCase() !== sha256) {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          statusCode: 400,
+          message: 'X-Content-SHA256 must be the SHA-256 digest of the uploaded archive',
+        });
+      }
+      let fileCount: number;
+      try {
+        const files = readSourceArchive(archive);
+        assertStackSource(files, stack.workingDir);
+        fileCount = files.length;
+      } catch (error) {
+        if (!(error instanceof IacSourceError)) throw error;
+        throw new AppError({ code: 'VALIDATION_ERROR', statusCode: 400, message: error.message });
+      }
+      const { source, created } = await managementTransaction(db, ws(c), (tx) =>
+        saveIacSource(tx, ws(c), stackId, { archive, sha256, fileCount }, actor(c), role(c)),
+      );
+      return c.json({ source }, created ? 201 : 200);
+    },
+  );
+
+  router.get('/accounts/:accountId/identity', requireWorkspacePermission(deps, 'iac:read'), async (c) => {
+    return c.json({ identity: await readIacPlanIdentity(db, ws(c), c.req.param('accountId') ?? '') });
+  });
+
+  router.put('/accounts/:accountId/identity', requireWorkspacePermission(deps, 'cloud_account:onboard'), async (c) => {
+    const identity = await readBody(c, iacPlanIdentitySchema);
+    await managementTransaction(db, ws(c), (tx) =>
+      saveIacPlanIdentity(tx, ws(c), c.req.param('accountId') ?? '', identity, actor(c), role(c)),
+    );
+    return c.json({ identity });
+  });
+
+  router.get('/retention', requireWorkspacePermission(deps, 'iac:read'), async (c) => {
+    return c.json({ policy: await readIacRetentionPolicy(db, ws(c)) });
+  });
+
+  router.put('/retention', requireWorkspacePermission(deps, 'iac:retention'), async (c) => {
+    const input = await readBody(c, iacRetentionPolicySchema);
+    const policy = await managementTransaction(db, ws(c), (tx) =>
+      saveIacRetentionPolicy(tx, ws(c), input, actor(c), role(c)),
+    );
+    return c.json({ policy });
+  });
+
+  router.get('/retirements', requireWorkspacePermission(deps, 'iac:read'), async (c) => {
+    const items = await db
+      .select()
+      .from(iacStateRetirements)
+      .where(eq(iacStateRetirements.workspaceId, ws(c)))
+      .orderBy(desc(iacStateRetirements.requestedAt))
+      .limit(100);
+    return c.json({ items });
+  });
+
+  router.post('/stacks/:stackId/state/purge', requireWorkspacePermission(deps, 'iac:purge'), async (c) => {
+    const input = await readBody(c, iacPurgeRequestSchema);
+    const retirement = await managementTransaction(db, ws(c), (tx) =>
+      requestIacStatePurge(tx, ws(c), c.req.param('stackId') ?? '', input, actor(c), role(c)),
+    );
+    return c.json({ retirement }, 202);
+  });
+
+  router.post('/retirements/:retirementId/decision', requireWorkspacePermission(deps, 'iac:purge'), async (c) => {
+    const input = await readBody(c, iacPurgeDecisionSchema);
+    const retirement = await managementTransaction(db, ws(c), (tx) =>
+      decideIacStatePurge(tx, ws(c), c.req.param('retirementId') ?? '', input, actor(c), role(c)),
+    );
+    return c.json({ retirement });
   });
 
   router.get('/stacks/:stackId/drift', requireWorkspacePermission(deps, 'iac:read'), async (c) => {

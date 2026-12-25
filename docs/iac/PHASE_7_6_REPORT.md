@@ -1,7 +1,8 @@
 # CloudPilot Phase 7.6: IaC State Lifecycle, Migration Integrity and Secure Runner
 
 Date: 24 December 2026
-Branch: `feat/phase-7-1-iac-foundation` (HEAD `65df53a`; Phase 7.2–7.6 changes are uncommitted and unpushed)
+Branch: `feat/phase-7-1-iac-foundation`. Phase 7.2–7.6 was later committed as `92d877f`
+Corrected on 25 December 2026: section 7 now says which code each result belongs to. [Phase 7.7](PHASE_7_7_REPORT.md) replaces the rule for disconnecting accounts and closes items 1, 3 and 4 of section 8
 Production readiness: **NOT READY FOR PRODUCTION**
 
 Apply and destroy remain disabled. No hosted database, cloud account or production system was touched.
@@ -16,8 +17,8 @@ Apply and destroy remain disabled. No hosted database, cloud account or producti
 | Plan correctness | **VERIFIED LIVE, without a container** | Production runner code driving Terraform 1.9.8 and a real provider |
 | Credential delivery | **VERIFIED, without a container** | Real process execution with a dummy token; no cloud account used |
 | Egress proxy | **VERIFIED LIVE, without a container network** | Real sockets and one real internet host |
-| Container isolation | **BLOCKED** | Docker is not running on this machine. A CI job is ready |
-| GitHub workflow | **PENDING** | Linted only. It needs a push |
+| Container isolation | **NOT VERIFIED** | Plans ran in real containers on GitHub, but the isolation test failed on a mistake in the test |
+| GitHub workflow | **FAILING** | 2 of 5 jobs; see [Phase 7.7, section 9](PHASE_7_7_REPORT.md) |
 | Source code delivery to the runner | **NOT IMPLEMENTED** | See section 8 |
 
 The worker still registers only the simulated executor. The real executor exists and is tested, but is deliberately not connected.
@@ -112,18 +113,22 @@ One live run combined PostgreSQL 17, encrypted state, the worker, the production
 
 ## 7. Test results
 
-| Suite | Passed | Failed |
-| --- | --- | --- |
-| Main total, all 9 workspaces | **281** | 0 |
+| Run | Code | Passed | Failed |
+| --- | --- | --- | --- |
+| Full suite, all 9 workspaces | **Before** the account-disconnect fix | 280 | 0 |
+| API suite and browser test only | After the fix | 24, and 1 | 0 |
+| Full suite, repeated on 25 December | Final code (`92d877f`) | 280 | **1** |
 
-Build, type-check and lint are clean in all 9 workspaces. The main run skips 33 conditional tests, which were run separately:
+The one failure was a worker test whose setup passed its 10-second limit while all suites ran together. The same file then passed 5 of 5 twice on its own. An earlier version of this report gave 281 as one total; no single full run on the final code had that result.
+
+Build, type-check and lint were clean in all 9 workspaces. The main run skips 33 conditional tests, which were run separately:
 
 | Conditional suite | Result |
 | --- | --- |
 | Live OPA cases (26), with OPA 1.23.3 | **26 passed** |
 | Migration chain (3), on PostgreSQL 17.12 | **3 passed** |
 | Real Terraform (3), as local processes | **3 passed** |
-| Real container (1) | **NOT RUN**, needs Docker |
+| Real container (1) | **NOT RUN** locally, failed on GitHub |
 
 Other runs:
 
@@ -131,14 +136,14 @@ Other runs:
 - `opa test`: 7 passed. Egress proxy: 5 passed.
 - Browser test in Chrome with an in-process worker loop: passes. Without the worker it fails, with the plan still `queued`. Redis and the real worker service were not part of this test.
 
-**CI:** new jobs cover PostgreSQL 17, the runner in real containers, and controlled egress. The browser job now gives the worker a state key. The workflow passes `actionlint`, but **none of these jobs has run on GitHub**.
+**CI:** new jobs cover PostgreSQL 17, the runner in real containers, and controlled egress. The browser job now gives the worker a state key. They first ran on GitHub on 24 December, when this phase was merged to `main` as `8a83f9b`. The browser job passed. The PostgreSQL and container jobs **failed because of mistakes in the tests**; [Phase 7.7, section 9](PHASE_7_7_REPORT.md) has the causes and fixes.
 
 ## 8. Open items
 
 **Before the real executor can be connected**
 
 1. **NOT IMPLEMENTED:** nothing delivers a stack's source code to the runner's read-only workspace.
-2. **BLOCKED:** container isolation has not been verified in a running container.
+2. **NOT VERIFIED:** the container isolation test has not passed yet.
 3. **NOT IMPLEMENTED:** nothing issues the short-lived cloud credentials that the runner now accepts.
 4. **OPEN:** policies `IAC-POL-002` (public exposure) and `IAC-POL-003` (encryption) see only a resource's address, type and reason. Real plans would not trigger them for a public bucket or an open firewall rule.
 

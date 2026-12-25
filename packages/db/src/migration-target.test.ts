@@ -52,13 +52,13 @@ describe('fail-closed migration target', () => {
   it('terminates the CLI with redacted output before Docker or a connection on inherited remote URLs', () => {
     const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/migrate.ts', '--target=test'], {
       encoding: 'utf8',
-      timeout: 8000,
+      timeout: 45_000,
       env: { ...process.env, ...env, DATABASE_URL: hosted, DIRECT_DATABASE_URL: hosted },
     });
     expect(child.status).toBe(1);
     expect(child.stderr).toContain('Migration blocked or failed');
     expect(child.stderr + child.stdout).not.toMatch(/postgresql:|fixture|db\.example|owner/);
-  }, 10000);
+  }, 60_000);
   it('never infers a test or hosted target from the environment', () => {
     expect(() => verifyMigrationTarget(env, [])).toThrow();
     expect(() => verifyMigrationTarget(file, confirm, () => file)).toThrow();

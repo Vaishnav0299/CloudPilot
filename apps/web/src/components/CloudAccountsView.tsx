@@ -265,10 +265,14 @@ export function CloudAccountsView({
 
   const disconnectMutation = useMutation({
     mutationFn: (accountId: string) => api.disconnectCloudAccount(workspaceId, accountId),
-    onSuccess: async () => {
+    onSuccess: async ({ stateRetained }) => {
       setDisconnectTarget(null);
       setValidatedSummaryAccount(null);
-      setActionFeedback('Account disconnected and secret reference purged from OpenBao.');
+      setActionFeedback(
+        stateRetained
+          ? 'Account disconnected and credential deleted from OpenBao. Its saved IaC state was kept.'
+          : 'Account disconnected and secret reference purged from OpenBao.',
+      );
       await queryClient.invalidateQueries({ queryKey: ['cloud-accounts', workspaceId] });
       await queryClient.invalidateQueries({ queryKey: ['resources', workspaceId] });
       await queryClient.invalidateQueries({ queryKey: ['sync-runs', workspaceId] });
@@ -1054,7 +1058,8 @@ export function CloudAccountsView({
             <DialogTitle>Disconnect {disconnectTarget?.displayName}</DialogTitle>
             <DialogDescription>
               This deletes the credential from OpenBao and removes discovered inventory records for
-              this account inside this workspace.
+              this account inside this workspace. If the account has saved IaC state, the account and
+              its records are kept without a credential, and state is only deleted by a separate purge.
             </DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-2">

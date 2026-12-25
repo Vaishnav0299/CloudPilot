@@ -52,7 +52,9 @@ async function createServerDatabase(serverUrl: string) {
     db,
     close: async () => {
       await pool.end();
-      await admin.query(`drop database ${name} with (force)`);
+      // `pool.end()` resolves before the server has closed the sessions. Without FORCE, PostgreSQL waits
+      // up to 5 seconds for them, and refuses if a test left a connection open.
+      await admin.query(`drop database ${name}`);
       await admin.end();
     },
   };

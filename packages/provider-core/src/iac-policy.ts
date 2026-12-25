@@ -27,6 +27,11 @@ export interface IacPolicyInput {
   estimatedMonthlyCostDeltaUsd?: number | null;
   restrictedResourceTypes?: readonly string[];
   maxProductionCostDeltaUsd?: number;
+  /**
+   * Set only for the simulator, whose resources have no configuration to inspect. Anything else must
+   * carry inspection findings for each created or updated resource, or it is blocked.
+   */
+  simulated?: boolean;
 }
 
 const PUBLIC_EXPOSURE_PATTERN = /(public_access|public_ingress|0\.0\.0\.0\/0|world_readable|unrestricted)/i;
@@ -43,6 +48,8 @@ export function evaluateIacPolicy(input: IacPolicyInput, now = new Date()): IacP
   const maxProdDelta = input.maxProductionCostDeltaUsd ?? 500;
 
   for (const change of input.summary.resourceChanges) {
+    const findings = change.findings ?? [];
+    const failed = (rule: string) => findings.some((f) => f.rule === rule && f.outcome === 'fail');
     const contextText = `${change.address} ${change.type} ${change.reason ?? ''}`;
 
     // IAC-POL-001: Destructive changes are blocking in plan-only / approval governance.
@@ -58,7 +65,7 @@ export function evaluateIacPolicy(input: IacPolicyInput, now = new Date()): IacP
     }
 
     // IAC-POL-002: Publicly exposed resources are blocked.
-    if (change.action !== 'delete' && PUBLIC_EXPOSURE_PATTERN.test(contextText)) {
+    if (change.action !== 'delete' && (PUBLIC_EXPOSURE_PATTERN.test(contextText) || failed('public_exposure'))) {
       violations.push({
         ruleId: 'IAC-POL-002',
         title: 'Public network or storage exposure detected',
@@ -70,7 +77,7 @@ export function evaluateIacPolicy(input: IacPolicyInput, now = new Date()): IacP
     }
 
     // IAC-POL-003: Unencrypted resources are blocked.
-    if (change.action !== 'delete' && UNENCRYPTED_PATTERN.test(contextText)) {
+    if (change.action !== 'delete' && (UNENCRYPTED_PATTERN.test(contextText) || failed('encryption'))) {
       violations.push({
         ruleId: 'IAC-POL-003',
         title: 'Encryption requirement violated',
@@ -102,6 +109,34 @@ export function evaluateIacPolicy(input: IacPolicyInput, now = new Date()): IacP
         blocking: false,
         address: change.address,
         reason: 'Production updates must document a change reason',
+      });
+    }
+
+    // IAC-POL-007: What the plan does not show, or nobody has taught us to read, is not assumed safe.
+    if (
+      input.simulated !== true &&
+      (change.action === 'create' || change.action === 'update') &&
+      (!change.findings || findings.some((f) => f.outcome === 'unknown'))
+    ) {
+      violations.push({
+        ruleId: 'IAC-POL-007',
+        title: 'Resource configuration could not be evaluated',
+        severity: 'high',
+        blocking: true,
+        address: change.address,
+        reason: 'The planned configuration is missing, not supported, or only known after apply',
+      });
+    }
+
+    // IAC-POL-008: Settings that weaken access control or protection against data loss.
+    if (failed('restricted_setting')) {
+      violations.push({
+        ruleId: 'IAC-POL-008',
+        title: 'Restricted resource setting',
+        severity: 'high',
+        blocking: true,
+        address: change.address,
+        reason: 'Resource configuration uses a restricted setting',
       });
     }
   }

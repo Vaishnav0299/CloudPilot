@@ -103,6 +103,8 @@ export const iacPlanRequestSchema = z
     trigger: z.enum(['manual', 'drift_check']).default('manual'),
     mode: z.literal('plan').default('plan'),
     variables: iacVariablesSchema,
+    /** An uploaded source version. The newest one is used if this is left out. */
+    sourceId: z.string().regex(SAFE_ID).optional(),
   })
   .strict();
 
@@ -124,6 +126,18 @@ export const iacPlanJobSchema = z
 
 export type IacPlanJobPayload = z.infer<typeof iacPlanJobSchema>;
 
+export const iacInspectionFindingSchema = z
+  .object({
+    rule: z.enum(['public_exposure', 'encryption', 'restricted_setting', 'configuration']),
+    /** `unknown`: the plan does not show enough to decide. Policy treats it like a failure. */
+    outcome: z.enum(['fail', 'unknown']),
+    /** Attribute name only, never its value. */
+    attribute: z.string().min(1).max(100),
+  })
+  .strict();
+
+export type IacInspectionFinding = z.infer<typeof iacInspectionFindingSchema>;
+
 // Allowlisted change summary: omits raw before/after attribute maps to prevent secret exposure.
 export const iacResourceChangeSchema = z
   .object({
@@ -132,6 +146,8 @@ export const iacResourceChangeSchema = z
     provider: z.string().min(1).max(64),
     action: z.enum(IAC_CHANGE_ACTIONS),
     reason: z.string().max(160).optional(),
+    /** Result of inspecting the planned configuration. Absent means that it was not inspected. */
+    findings: z.array(iacInspectionFindingSchema).max(20).optional(),
   })
   .strict();
 
@@ -186,6 +202,87 @@ export const iacApprovalPolicySchema = z
   .strict();
 
 export type IacApprovalPolicy = z.infer<typeof iacApprovalPolicySchema>;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Which read-only cloud identity plans may assume. Names only: no secret is ever part of this. */
+export const iacPlanIdentitySchema = z
+  .discriminatedUnion('providerId', [
+    z
+      .object({
+        providerId: z.literal('aws'),
+        accountId: z.string().regex(/^\d{12}$/, 'AWS account ID must be 12 digits'),
+        roleArn: z.string().max(512).regex(/^arn:aws:iam::\d{12}:role\/[A-Za-z0-9+=,.@/_-]+$/, 'Invalid IAM role ARN'),
+        region: z.string().regex(/^[a-z]{2}(-[a-z]+)+-\d$/, 'Invalid AWS region'),
+      })
+      .strict(),
+    z
+      .object({
+        providerId: z.literal('gcp'),
+        projectId: z.string().regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/, 'Invalid project ID'),
+        workloadIdentityProvider: z
+          .string()
+          .regex(
+            /^projects\/\d+\/locations\/global\/workloadIdentityPools\/[a-z0-9-]+\/providers\/[a-z0-9-]+$/,
+            'Invalid workload identity provider name',
+          ),
+        serviceAccountEmail: z
+          .string()
+          .regex(/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/, 'Invalid service account email'),
+      })
+      .strict(),
+    z
+      .object({
+        providerId: z.literal('azure'),
+        tenantId: z.string().regex(UUID, 'Tenant ID must be a UUID'),
+        subscriptionId: z.string().regex(UUID, 'Subscription ID must be a UUID'),
+        clientId: z.string().regex(UUID, 'Client ID must be a UUID'),
+      })
+      .strict(),
+  ])
+  .refine((i) => i.providerId !== 'aws' || i.roleArn.startsWith(`arn:aws:iam::${i.accountId}:role/`), {
+    message: 'The IAM role must belong to the AWS account',
+  });
+
+export type IacPlanIdentity = z.infer<typeof iacPlanIdentitySchema>;
+
+export const iacPurgeRequestSchema = z
+  .object({
+    /** Must repeat `<account name>/<stack name>` exactly. */
+    confirmation: z.string().min(1).max(300),
+    reason: z.string().trim().min(10).max(500),
+  })
+  .strict();
+
+export const iacPurgeDecisionSchema = z
+  .object({ decision: z.enum(['approved', 'cancelled']), reason: z.string().trim().min(3).max(500) })
+  .strict();
+
+export const iacRetentionPolicySchema = z
+  .object({
+    /** Days that state is kept after its account was disconnected. */
+    minRetentionDays: z.number().int().min(0).max(3650),
+    /** How long backups and replicas may still contain deleted state. */
+    backupRetentionDays: z.number().int().min(1).max(3650),
+    legalHold: z.boolean(),
+    legalHoldReason: z.string().trim().min(3).max(500).nullable().default(null),
+    /** User IDs of admins that an owner allows to request or authorize purges. */
+    purgeAdmins: z.array(z.string().regex(SAFE_ID)).max(20).default([]),
+  })
+  .strict()
+  .refine((p) => !p.legalHold || p.legalHoldReason, 'A legal hold needs a reason');
+
+export type IacRetentionPolicy = z.infer<typeof iacRetentionPolicySchema>;
+
+export const DEFAULT_IAC_RETENTION_POLICY: IacRetentionPolicy = {
+  minRetentionDays: 30,
+  backupRetentionDays: 35,
+  legalHold: false,
+  legalHoldReason: null,
+  purgeAdmins: [],
+};
+
+export type IacRetirementStatus = 'pending' | 'approved' | 'purged' | 'cancelled';
 
 export const iacPlanFilterSchema = z
   .object({

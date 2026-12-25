@@ -38,6 +38,8 @@ export interface IacPlanContext {
   variables: IacVariables;
   /** Decrypted current state, or null when the stack verifiably has none. Sensitive: never log it. */
   currentState: { content: string; serial: number; lineage: string } | null;
+  /** The source archive pinned to this run, or null if the stack has none. */
+  source?: { archive: Buffer; sha256: string } | null;
   signal: AbortSignal;
 }
 

@@ -268,8 +268,36 @@ The IaC worker refuses every plan until `IAC_STATE_KEYRING_FILE` points to a key
 { "active": "k1", "keys": { "k1": "<base64 of 32 random bytes>" } }
 ```
 
-- **Rotate:** add the new key, make it `active`, keep the old key, and restart the worker. It re-encrypts up to 25 versions every 30 seconds. Remove the old key only when no row in `iac_state_versions` has its `key_id`.
+- **Rotate:** add the new key, make it `active`, keep the old key, and restart the worker. It re-encrypts up to 25 versions every 30 seconds. Backups can need the old key for longer than the database does, so remove it only when `pnpm --filter @cloudpilot/worker iac:key-usage` says it may be removed.
 - **Import existing state:** `pnpm --filter @cloudpilot/worker iac:import-state --workspace <id> --account <id> --stack <id> --file -` reads state JSON from standard input. Do this before the first plan of a stack that already has infrastructure, or its resources are shown as new.
+
+### IaC source code
+
+Plans run a source version that was uploaded for the stack. Each upload becomes a new, unchangeable version, and a plan is tied to one version when it is requested (the newest, unless it names a `sourceId`).
+
+Send a `.tar.gz` to `POST /api/workspaces/<id>/iac/stacks/<id>/sources`, with its SHA-256 digest in the `X-Content-SHA256` header. The stack's working directory must contain the code and `.terraform.lock.hcl`. Links, state files, `.git` and `.terraform` are refused. Limits are 5 MB packed, 20 MB unpacked and 1000 files.
+
+### Temporary cloud access for plans
+
+A plan gets a cloud session that lasts at most 15 minutes. The worker signs a token with a key that stays in OpenBao, and the cloud exchanges it. No long-lived cloud secret is stored. The worker does not use this yet, because the real runner is not connected.
+
+1. In OpenBao, enable `transit` and create the key `cloudpilot-iac-identity` with type `rsa-2048`. Give the worker the policy in [iac-plan-policy.hcl](../infra/openbao/policies/iac-plan-policy.hcl).
+2. Run `pnpm --filter @cloudpilot/worker iac:identity-documents` with `IAC_IDENTITY_ISSUER` set to an HTTPS address you control. Serve the two documents it prints at the paths shown. Repeat this directly after each key rotation: the new key is used at once, and clouds refuse its tokens until the document is updated.
+3. In the cloud account, trust that issuer for exactly this subject: `workspace:<id>:account:<id>:stack:<id>:phase:plan`. Give the role read access only to what the stack needs. On Azure the assigned role is the only limit, so it must be `Reader` or narrower.
+4. Save the role with `PUT /api/workspaces/<id>/iac/accounts/<id>/identity`. It holds names only.
+
+Cloudflare and DigitalOcean offer only long-lived tokens here, so their plans are refused.
+
+### Retiring IaC state
+
+Disconnecting an account deletes its credentials but keeps its saved state. Reconnecting makes the state usable again. State is deleted only by a purge:
+
+1. Disconnect the account.
+2. An owner, or an admin that an owner named in `purgeAdmins`, sends `POST .../iac/stacks/<id>/state/purge` with a reason and the confirmation `<account name>/<stack name>`.
+3. A second authorized person approves it with `POST .../iac/retirements/<id>/decision`.
+4. The worker deletes the state after the retention period.
+
+Owners set the periods and a legal hold with `PUT .../iac/retention`. The defaults are 30 days before deletion and 35 days for backups. Set `backupRetentionDays` to at least the real lifetime of your database backups and replicas: CloudPilot does not delete those, and uses the value to decide how long keys are needed.
 
 ### Database tests on PostgreSQL 17
 

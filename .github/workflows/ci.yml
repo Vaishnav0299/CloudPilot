@@ -111,8 +111,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build shared package
-        run: pnpm --filter @cloudpilot/shared build
+      - name: Build packages and apps
+        run: pnpm build
 
       - name: Prepare the read-only provider mirror
         run: |
@@ -131,12 +131,35 @@ jobs:
           export CLOUDPILOT_IAC_VERIFIED_IMAGES="{\"terraform\":{\"1.9.8\":\"$TERRAFORM_IMAGE\"}}"
           pnpm --filter @cloudpilot/provider-core exec vitest run src/iac-runner-live.test.ts
 
-      - name: Verify controlled egress
+      - name: Start the egress proxy
         run: |
           docker network create --internal cloudpilot-iac-egress
           docker run -d --name egress-proxy -e EGRESS_ALLOWED_HOSTS=releases.hashicorp.com \
             -v "$PWD/infra/iac-egress-proxy/proxy.mjs:/proxy.mjs:ro" node:22-alpine node /proxy.mjs
           docker network connect cloudpilot-iac-egress egress-proxy
+
+      # Uploaded source, encrypted state, and temporary credentials, up to the policy decision.
+      - name: Run the whole plan pipeline in hardened containers
+        env:
+          CLOUDPILOT_IAC_LIVE: docker
+        run: |
+          export CLOUDPILOT_IAC_VERIFIED_IMAGES="{\"terraform\":{\"1.9.8\":\"$TERRAFORM_IMAGE\"}}"
+          pnpm --filter @cloudpilot/worker exec vitest run src/iac-pipeline.test.ts
+
+      - name: Issue workload identity tokens with a real vault
+        env:
+          CLOUDPILOT_TEST_BAO_ADDR: http://127.0.0.1:18200
+        run: |
+          CLOUDPILOT_TEST_BAO_ROOT="$(openssl rand -hex 16)"
+          export CLOUDPILOT_TEST_BAO_ROOT
+          docker run -d --name test-vault -p 127.0.0.1:18200:8200 openbao/openbao:2.1 \
+            server -dev -dev-no-store-token -dev-root-token-id="$CLOUDPILOT_TEST_BAO_ROOT" -dev-listen-address=0.0.0.0:8200
+          curl -fsS --retry 20 --retry-delay 1 --retry-all-errors "$CLOUDPILOT_TEST_BAO_ADDR/v1/sys/health"
+          pnpm --filter @cloudpilot/worker exec vitest run src/iac-vault-live.test.ts
+          docker rm -f test-vault
+
+      - name: Verify controlled egress
+        run: |
           docker pull -q curlimages/curl:8.11.1
           sleep 2
           fetch() { docker run --rm --network cloudpilot-iac-egress curlimages/curl:8.11.1 -fsS -m 15 -o /dev/null "$@"; }

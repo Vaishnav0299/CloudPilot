@@ -33,8 +33,8 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     '*',
     cors({
       origin: deps.config.webOrigins,
-      allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'x-correlation-id'],
-      allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'x-correlation-id', 'X-Content-SHA256'],
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       credentials: true,
     }),
   );

@@ -2,6 +2,16 @@
 
 `iac_plan.rego` implements the same policy decisions as `evaluateIacPolicy`, in the format consumed by `evaluateWithOpaHttp` in `packages/provider-core/src/iac-policy.ts`.
 
+## Resource Inspection
+
+The worker reads the planned configuration of each created or updated resource and passes only findings to the policy, never values. Each finding has a `rule`, an `outcome` (`fail` or `unknown`), and an attribute name.
+
+- `IAC-POL-002` and `IAC-POL-003` block public exposure and missing encryption, from findings as well as from plan text.
+- `IAC-POL-007` blocks a resource whose configuration is missing, not supported, or only known after apply. Only the simulator (`"simulated": true`) is exempt, because its resources have no configuration.
+- `IAC-POL-008` blocks restricted settings, such as administrator rights or `force_destroy`.
+
+A resource type is supported once it has an entry in `packages/provider-core/src/iac-inspect.ts`. Types without one are blocked.
+
 ## Local Sidecar Command (when Docker or `opa` CLI is available)
 
 ```sh
@@ -44,4 +54,4 @@ The `opa-policy` CI job runs both with a pinned OPA version.
 
 ## Status
 
-Verified locally with OPA 1.23.3 on 24 December 2026. The CI job has not run yet, no sidecar is deployed, and the worker still uses the built-in TypeScript evaluator.
+Verified locally with OPA 1.23.3 on 25 December 2026. The CI job passed on `main` (`8a83f9b`) on 24 December with the Phase 7.6 rules; the current rules have only run locally. No sidecar is deployed, and the worker still uses the built-in TypeScript evaluator.

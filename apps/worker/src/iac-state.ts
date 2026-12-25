@@ -4,6 +4,8 @@ import {
   markIacStateUnconfigured,
   parseIacState,
   parseIacStateKeyring,
+  purgeDueIacState,
+  touchIacStateKeys,
   type Database,
   type DbStateScope,
   type DbStateVersionSummary,
@@ -20,18 +22,24 @@ export function createStateStore(
 }
 
 /**
- * One maintenance pass: record evidence that the keys work, then move some versions off retired keys.
- * Versions are only re-encrypted while every key verifies.
+ * One maintenance pass: carry out approved purges that are due, record evidence that the keys work,
+ * then move some versions off retired keys. Versions are only re-encrypted while every key verifies.
  */
 export async function maintainState(
   db: Database,
   store: PostgresEncryptedStateBackend | undefined,
 ): Promise<void> {
-  if (!store) {
-    await markIacStateUnconfigured(db);
-    return;
+  try {
+    if (!store) {
+      await markIacStateUnconfigured(db);
+      return;
+    }
+    if (await store.verifyKeys()) await store.reencryptRetired();
+    await touchIacStateKeys(db);
+  } finally {
+    // Needs no key, and must not wait for a key problem to be solved.
+    await purgeDueIacState(db);
   }
-  if (await store.verifyKeys()) await store.reencryptRetired();
 }
 
 /**

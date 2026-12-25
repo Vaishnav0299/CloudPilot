@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import type {
   IacApprovalState, IacEngine, IacEnvironment, IacExecutionMode, IacLogLevel, IacLogStage,
-  IacPlanState, IacPlanSummary, IacStateBackend, IacVariables,
+  IacPlanIdentity, IacPlanState, IacPlanSummary, IacRetentionPolicy, IacRetirementStatus, IacStateBackend, IacVariables,
   SecurityPolicy, SecurityScenario, SecurityIdentity, SecurityKind, SecurityCheck, FindingState, Severity,
   AlertState, Observation, Scenario, RuleKind, BudgetInput, CostLine, Currency, ActionName, ActionParams, OperationPreview, OperationState, OperationPolicy, Protection,
   CloudAccountStatus,
@@ -14,6 +14,7 @@ import type {
 import {
   date, numeric, unique, type AnyPgColumn, foreignKey, primaryKey, serial,
   boolean,
+  customType,
   index,
   integer,
   jsonb,
@@ -150,6 +151,8 @@ export const cloudAccounts = pgTable(
     lastSyncStatus: text('last_sync_status').$type<'succeeded' | 'failed'>(),
     lastErrorCode: text('last_error_code'),
     lastErrorMessage: text('last_error_message'),
+    /** Set when a person disconnected the account but its IaC state is kept. */
+    detachedAt: timestamp('detached_at', { withTimezone: true }),
     createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -633,6 +636,8 @@ export const iacStateMetadata = pgTable('iac_state_metadata', {
   checksumSha256: text('checksum_sha256'),
   lockedByRunId: text('locked_by_run_id'),
   lockedAt: instant('locked_at'),
+  /** State was deleted on request. Plans are refused until state is imported again. */
+  purgedAt: instant('purged_at'),
   updatedAt: instant('updated_at').defaultNow().notNull(),
 }, (t) => [
   foreignKey({
@@ -640,6 +645,33 @@ export const iacStateMetadata = pgTable('iac_state_metadata', {
     foreignColumns: [iacStacks.workspaceId, iacStacks.accountId, iacStacks.id],
   }).onDelete('cascade'),
   primaryKey({ columns: [t.workspaceId, t.stackId] }),
+]).enableRLS();
+
+const bytea = customType<{ data: Buffer; driverData: Uint8Array }>({
+  dataType: () => 'bytea',
+  toDriver: (value) => value,
+  fromDriver: (value) => Buffer.from(value),
+});
+
+// Phase 7.7: each upload is a new version. A trigger in migration 0009 refuses to change the content.
+export const iacSources = pgTable('iac_sources', {
+  ...scopedAccount(),
+  id: key(),
+  stackId: text('stack_id').notNull(),
+  version: integer('version').notNull(),
+  sha256: text('sha256').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  fileCount: integer('file_count').notNull(),
+  archive: bytea('archive').notNull(),
+  uploadedBy: text('uploaded_by').references(() => user.id, { onDelete: 'set null' }),
+  createdAt: created(),
+}, (t) => [
+  foreignKey({
+    columns: [t.workspaceId, t.accountId, t.stackId],
+    foreignColumns: [iacStacks.workspaceId, iacStacks.accountId, iacStacks.id],
+  }).onDelete('cascade'),
+  unique('iac_source_scope').on(t.workspaceId, t.stackId, t.id),
+  unique('iac_source_version').on(t.workspaceId, t.stackId, t.version),
 ]).enableRLS();
 
 export const iacPlanRuns = pgTable('iac_plan_runs', {
@@ -653,6 +685,9 @@ export const iacPlanRuns = pgTable('iac_plan_runs', {
   state: text('state').$type<IacPlanState>().notNull().default('queued'),
   credentialVersion: integer('credential_version').notNull(),
   variables: jsonb('variables').$type<IacVariables>().notNull().default({}),
+  /** Pinned when the plan is requested, so a later upload cannot change what runs. */
+  sourceId: text('source_id'),
+  sourceSha256: text('source_sha256'),
   summary: jsonb('summary').$type<IacPlanSummary>(),
   planDigest: text('plan_digest'),
   hasDestructiveChanges: boolean('has_destructive_changes').notNull().default(false),
@@ -672,6 +707,10 @@ export const iacPlanRuns = pgTable('iac_plan_runs', {
     columns: [t.workspaceId, t.accountId, t.stackId],
     foreignColumns: [iacStacks.workspaceId, iacStacks.accountId, iacStacks.id],
   }).onDelete('cascade'),
+  foreignKey({
+    columns: [t.workspaceId, t.stackId, t.sourceId],
+    foreignColumns: [iacSources.workspaceId, iacSources.stackId, iacSources.id],
+  }).onDelete('no action'),
   unique('iac_run_scope').on(t.workspaceId, t.stackId, t.id),
   unique('iac_run_ws_id').on(t.workspaceId, t.id),
   uniqueIndex('iac_active_stack').on(t.workspaceId, t.stackId).where(sql`state in ('queued','running')`),
@@ -758,8 +797,56 @@ export const iacStateKeys = pgTable('iac_state_keys', {
   ciphertext: text('ciphertext').notNull(),
   verified: boolean('verified').notNull(),
   checkedAt: instant('checked_at').notNull(),
+  /** Last time any saved state was known to need this key. Backups may need it for longer. */
+  lastReferencedAt: instant('last_referenced_at'),
   createdAt: created(),
 }).enableRLS();
+
+// Which read-only cloud identity plans of an account assume. Contains names, never credentials.
+export const iacPlanIdentities = pgTable('iac_plan_identities', {
+  ...scopedAccount(),
+  identity: jsonb('identity').$type<IacPlanIdentity>().notNull(),
+  updatedBy: text('updated_by').references(() => user.id, { onDelete: 'set null' }),
+  updatedAt: instant('updated_at').defaultNow().notNull(),
+}, (t) => [primaryKey({ columns: [t.workspaceId, t.accountId] }), accountFK(t)]).enableRLS();
+
+export const iacRetentionPolicies = pgTable('iac_retention_policies', {
+  workspaceId: workspaceKey().primaryKey(),
+  policy: jsonb('policy').$type<IacRetentionPolicy>().notNull(),
+  updatedBy: text('updated_by').references(() => user.id, { onDelete: 'set null' }),
+  updatedAt: instant('updated_at').defaultNow().notNull(),
+}).enableRLS();
+
+// Record of state deletions. Refers only to the workspace, so it outlives the account and the stack;
+// people are plain ids for the same reason.
+export const iacStateRetirements = pgTable('iac_state_retirements', {
+  workspaceId: workspaceKey(),
+  id: key(),
+  accountId: text('account_id').notNull(),
+  accountName: text('account_name').notNull(),
+  stackId: text('stack_id').notNull(),
+  stackName: text('stack_name').notNull(),
+  status: text('status').$type<IacRetirementStatus>().notNull().default('pending'),
+  reason: text('reason').notNull(),
+  serials: jsonb('serials').$type<number[]>().notNull(),
+  keyIds: jsonb('key_ids').$type<string[]>().notNull(),
+  requestedBy: text('requested_by').notNull(),
+  requestedAt: created(),
+  authorizedBy: text('authorized_by'),
+  authorizedAt: instant('authorized_at'),
+  authorizationReason: text('authorization_reason'),
+  cancelledBy: text('cancelled_by'),
+  cancelledAt: instant('cancelled_at'),
+  executeAfter: instant('execute_after').notNull(),
+  /** Why the last attempt did not delete anything. */
+  blockedBy: text('blocked_by'),
+  purgedAt: instant('purged_at'),
+  /** Until then, backups and replicas can still contain the deleted state. */
+  backupsExpireAt: instant('backups_expire_at'),
+}, (t) => [
+  uniqueIndex('iac_open_retirement').on(t.workspaceId, t.stackId).where(sql`status in ('pending','approved')`),
+  index('iac_retirement_due').on(t.status, t.executeAfter),
+]).enableRLS();
 
 export const iacDriftReports = pgTable('iac_drift_reports', {
   ...scopedAccount(),
@@ -805,6 +892,7 @@ export const iacPolicyEvaluations = pgTable('iac_policy_evaluations', {
 ]).enableRLS();
 
 export const schema = {
+  iacSources, iacPlanIdentities, iacRetentionPolicies, iacStateRetirements,
   iacStateKeys, iacStateVersions, iacDriftReports, iacPolicyEvaluations,
   iacStacks, iacStateMetadata, iacPlanRuns, iacExecutionLogs, iacApprovals,
   securityRulesTable,securityPolicies,securitySources,securityRuns,securityControls,securityFindings,securityEvents,securityExceptions,

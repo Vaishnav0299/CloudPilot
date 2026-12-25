@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNull, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, or } from 'drizzle-orm';
 import {
   AppError,
   assertIacStateRef,
@@ -18,6 +18,7 @@ import {
   iacExecutionLogs,
   iacPlanRuns,
   iacPolicyEvaluations,
+  iacSources,
   iacStacks,
   iacStateMetadata,
   notificationChannels,
@@ -45,7 +46,9 @@ export async function recordIacAudit(
     actorUserId: string | null;
     actorRole: string | null;
     action: string;
-    targetType: 'iac_stack' | 'iac_plan_run' | 'iac_approval';
+    targetType:
+      | 'iac_stack' | 'iac_plan_run' | 'iac_approval' | 'iac_source' | 'iac_state_retirement'
+      | 'cloud_account' | 'workspace';
     targetId: string;
     outcome: 'success' | 'denied' | 'failure';
     metadata?: Record<string, unknown>;
@@ -178,6 +181,20 @@ export async function requestIacPlan(
     );
   if (active) fail('Another plan run is already active for this stack', 409, 'CONFLICT');
 
+  const [source] = await tx
+    .select({ id: iacSources.id, sha256: iacSources.sha256 })
+    .from(iacSources)
+    .where(
+      and(
+        eq(iacSources.workspaceId, workspaceId),
+        eq(iacSources.stackId, stackId),
+        ...(input.sourceId ? [eq(iacSources.id, input.sourceId)] : []),
+      ),
+    )
+    .orderBy(desc(iacSources.version))
+    .limit(1);
+  if (input.sourceId && !source) fail('Source version unavailable for this stack', 404, 'NOT_FOUND');
+
   const id = randomUUID();
   const [run] = await tx
     .insert(iacPlanRuns)
@@ -193,6 +210,8 @@ export async function requestIacPlan(
       state: 'queued',
       credentialVersion: account.credentialVersion,
       variables: input.variables,
+      sourceId: source?.id ?? null,
+      sourceSha256: source?.sha256 ?? null,
       requestedBy: actorUserId,
       correlationId,
     })
@@ -214,6 +233,7 @@ export async function requestIacPlan(
       mode: 'plan',
       trigger: input.trigger,
       credentialVersion: account.credentialVersion,
+      sourceSha256: source?.sha256 ?? null,
       correlationId,
     },
   });

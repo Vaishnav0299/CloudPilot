@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,11 +7,14 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ContainerIacExecutor,
   DockerPlanOnlyRunner,
+  IacSourceWorkspace,
   createDockerExec,
   loadVerifiedDigestsFromEnv,
+  sourceDigest,
   type ContainerExecFn,
   type IacPlanContext,
 } from './index.js';
+import { LIVE_FIXTURE_ACTIONS, liveFixtureState, localProcessExec, packFolder } from './testing.js';
 
 /**
  * Drives the production runner and executor with a real Terraform binary and provider.
@@ -25,75 +28,32 @@ const mode = process.env.CLOUDPILOT_IAC_LIVE;
 const fixture = resolve(dirname(fileURLToPath(import.meta.url)), '../test-fixtures/iac-workspace');
 const STATE_SECRET = 'state-only-secret-5d1e';
 
-const fileAttributes = (name: string, content: string) => {
-  const hash = (algorithm: string, encoding: 'hex' | 'base64') =>
-    createHash(algorithm).update(content).digest(encoding);
-  return {
-    content,
-    content_base64: null,
-    content_base64sha256: hash('sha256', 'base64'),
-    content_base64sha512: hash('sha512', 'base64'),
-    content_md5: hash('md5', 'hex'),
-    content_sha1: hash('sha1', 'hex'),
-    content_sha256: hash('sha256', 'hex'),
-    content_sha512: hash('sha512', 'hex'),
-    directory_permission: '0777',
-    file_permission: '0777',
-    filename: `./${name}.txt`,
-    id: hash('sha1', 'hex'),
-    sensitive_content: null,
-    source: null,
-  };
-};
-const resource = (type: string, name: string, provider: string, attributes: unknown) => ({
-  mode: 'managed',
-  type,
-  name,
-  provider: `provider["${provider}"]`,
-  instances: [{ schema_version: 0, attributes, sensitive_attributes: [] }],
-});
-const localFile = (name: string, content: string) =>
-  resource('local_file', name, 'registry.terraform.io/hashicorp/local', fileAttributes(name, content));
-const terraformData = (name: string, input: string) =>
-  resource('terraform_data', name, 'terraform.io/builtin/terraform', {
-    id: randomUUID(),
-    input: { value: input, type: 'string' },
-    output: { value: input, type: 'string' },
-    triggers_replace: null,
-  });
-const state = JSON.stringify({
-  version: 4,
-  terraform_version: '1.9.8',
-  serial: 7,
-  lineage: 'live-fixture',
-  outputs: { secret: { value: STATE_SECRET, type: 'string', sensitive: true } },
-  resources: [
-    localFile('existing', 'existing'),
-    localFile('replaced', 'old'),
-    localFile('vanished', 'vanished'),
-    terraformData('app', 'v1'),
-    terraformData('removed', 'gone'),
-  ],
-  check_results: null,
-});
+const state = liveFixtureState(STATE_SECRET);
 
 describe.runIf(mode)(`real Terraform through the production runner (${mode})`, () => {
   let temp: string;
   let images: Parameters<typeof loadVerifiedDigestsFromEnv>[0] = process.env;
   const calls: Array<readonly string[]> = [];
   const probes: Array<(name: string) => Promise<void>> = [];
-  const workspaces: string[] = [];
+  const probeErrors: unknown[] = [];
+  let workspaceRoot: string | undefined;
+  const archive = packFolder(fixture);
   let beforePlan: (() => Promise<void>) | undefined;
   let exec: ContainerExecFn;
 
   beforeAll(() => {
     if (mode !== 'docker' && mode !== 'local') throw new Error('CLOUDPILOT_IAC_LIVE must be docker or local');
     temp = mkdtempSync(join(tmpdir(), 'cp-iac-live-'));
-    const real =
-      mode === 'docker'
-        ? createDockerExec()
-        : localProcesses(process.env.CLOUDPILOT_IAC_TERRAFORM_BIN!, process.env.CLOUDPILOT_IAC_PROVIDER_MIRROR!);
+    let real = createDockerExec();
     if (mode === 'local') {
+      workspaceRoot = join(temp, 'source');
+      mkdirSync(workspaceRoot);
+      real = localProcessExec({
+        terraform: process.env.CLOUDPILOT_IAC_TERRAFORM_BIN!,
+        mirror: process.env.CLOUDPILOT_IAC_PROVIDER_MIRROR!,
+        workspaceRoot,
+        temp,
+      });
       images = {
         CLOUDPILOT_IAC_VERIFIED_IMAGES: JSON.stringify({
           terraform: { '1.9.8': `local/terraform@sha256:${'0'.repeat(64)}` },
@@ -104,66 +64,24 @@ describe.runIf(mode)(`real Terraform through the production runner (${mode})`, (
       calls.push(args);
       if (args.includes('plan')) await beforePlan?.();
       const res = await real(binary, args, options);
-      if (args.includes('plan')) for (const probe of probes) await probe(args[args.indexOf('terraform') - 1]!);
+      // Thrown here, the runner would report a failed check as a failed plan and hide the reason.
+      if (args.includes('plan')) {
+        for (const probe of probes) await probe(args[args.indexOf('terraform') - 1]!).catch((e) => probeErrors.push(e));
+      }
       return res;
     };
   });
   afterAll(() => {
-    for (const dir of [temp, ...workspaces]) rmSync(dir, { recursive: true, force: true });
+    rmSync(temp, { recursive: true, force: true });
   });
-
-  /** Maps the runner's docker commands to local processes and its container paths to local folders. */
-  function localProcesses(terraform: string, mirror: string): ContainerExecFn {
-    const containers = new Map<string, { env: Record<string, string>; cwd: string; tmpfs: string }>();
-    return async (_binary, args, options) => {
-      const ok = { exitCode: 0, stdout: '', stderr: '' };
-      if (args[0] === 'rm') {
-        const c = containers.get(args[2]!);
-        // Docker ends every process with the container; here a killed plugin may need a moment.
-        if (c) rmSync(join(temp, 'fs', c.tmpfs), { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
-        return ok;
-      }
-      const map = (value: string) =>
-        value
-          .replace('/cloudpilot/providers', mirror.replaceAll('\\', '/'))
-          .replace('/workspace', fixture.replaceAll('\\', '/'))
-          .replace('/tmp/cloudpilot-iac-', `${temp.replaceAll('\\', '/')}/fs/tmp/cloudpilot-iac-`);
-      const after = (flag: string) => args.flatMap((a, i) => (args[i - 1] === flag ? [a] : []));
-      if (args[0] === 'run') {
-        const tmpfs = after('--tmpfs')[0]!.split(':')[0]!;
-        mkdirSync(join(temp, 'fs', tmpfs), { recursive: true });
-        const env = Object.fromEntries(
-          after('-e').map((e) => [e.slice(0, e.indexOf('=')), map(e.slice(e.indexOf('=') + 1))]),
-        );
-        const tmp = map(tmpfs);
-        containers.set(after('--name')[0]!, { env: { ...env, TMP: tmp, TEMP: tmp }, cwd: map(after('-w')[0]!), tmpfs });
-        return ok;
-      }
-      const at = args.findIndex((a) => containers.has(a));
-      const container = containers.get(args[at]!)!;
-      const [program, ...rest] = args.slice(at + 1);
-      if (program === '/bin/dd') {
-        writeFileSync(map(rest[0]!.slice(3)), options.input ?? '');
-        return ok;
-      }
-      return createDockerExec(terraform, { prefixArgs: [`-chdir=${container.cwd}`] })('docker', rest.map(map), {
-        ...options,
-        env: { ...container.env, ...options.env },
-      });
-    };
-  }
 
   function plan(currentState: IacPlanContext['currentState'], overrides: Partial<IacPlanContext> = {}, timeoutMs = 60_000) {
     const runId = `run_live_${randomUUID().slice(0, 8)}`;
-    if (mode === 'docker') {
-      const workspace = `/var/lib/cloudpilot/iac-ro/${runId}`;
-      cpSync(fixture, workspace, { recursive: true });
-      workspaces.push(workspace);
-    }
     calls.length = 0;
     return new ContainerIacExecutor({
       engine: 'terraform',
       runner: new DockerPlanOnlyRunner(exec),
+      workspace: new IacSourceWorkspace({ root: workspaceRoot }),
       verifiedImages: loadVerifiedDigestsFromEnv(images),
       timeoutMs,
     }).plan({
@@ -180,31 +98,24 @@ describe.runIf(mode)(`real Terraform through the production runner (${mode})`, (
       credentialRef: 'ref',
       variables: { app_version: 'v2' },
       currentState,
+      source: { archive, sha256: sourceDigest(archive) },
       signal: new AbortController().signal,
       ...overrides,
     });
   }
   const current = { content: state, serial: 7, lineage: 'live-fixture' };
-  const before = readdirSync(join(fixture, 'stacks/live')).sort();
 
   it('classifies existing, changed, replaced, removed, vanished, and new resources from real state', async () => {
     const result = await plan(current);
     expect(result, JSON.stringify(result.logs)).toMatchObject({ status: 'succeeded', exitCode: 2 });
     const actions = result.summary!.resourceChanges.map((c) => `${c.address} ${c.action}`).sort();
-    expect(actions).toEqual([
-      'local_file.added create',
-      'local_file.existing no-op',
-      'local_file.replaced create',
-      'local_file.replaced delete',
-      'local_file.vanished create',
-      'terraform_data.app update',
-      'terraform_data.removed delete',
-    ]);
+    expect(actions).toEqual(LIVE_FIXTURE_ACTIONS);
     expect(result.summary).toMatchObject({ noOp: 1, change: 1, destroy: 2, hasDestructiveChanges: true });
 
     expect(JSON.stringify(result)).not.toContain(STATE_SECRET);
     expect(JSON.stringify(calls)).not.toContain(STATE_SECRET);
-    expect(readdirSync(join(fixture, 'stacks/live')).sort()).toEqual(before);
+    // The unpacked source is gone as soon as the plan ends.
+    expect(readdirSync(workspaceRoot ?? '/var/lib/cloudpilot/iac-ro')).toEqual([]);
   }, 60_000);
 
   it('would report everything as new without state, which is why the worker refuses to plan then', async () => {
@@ -261,19 +172,28 @@ describe.runIf(mode)(`real Terraform through the production runner (${mode})`, (
       expect(info.Mounts.filter((m: { Type: string; RW: boolean }) => m.Type === 'bind' && m.RW)).toEqual([]);
       expect(JSON.stringify(info)).not.toContain(STATE_SECRET);
 
-      expect((await run('exec', name, '/bin/id', '-u')).stdout.trim()).toBe('65532');
-      for (const path of ['/probe', '/workspace/probe', '/cloudpilot/providers/probe']) {
-        expect((await run('exec', name, '/bin/touch', path)).exitCode, path).not.toBe(0);
+      // Process 1, and a process started through `docker exec`, which is how Terraform runs.
+      for (const pid of ['1', 'self']) {
+        const { stdout } = await run('exec', name, '/bin/cat', `/proc/${pid}/status`);
+        expect(stdout, pid).toMatch(/^Uid:\s+65532\s+65532\s+65532\s+65532$/m);
+        expect(stdout, pid).toMatch(/^CapEff:\s+0{16}$/m);
+        expect(stdout, pid).toMatch(/^CapBnd:\s+0{16}$/m);
+        expect(stdout, pid).toMatch(/^NoNewPrivs:\s+1$/m);
       }
-      expect((await run('exec', name, '/bin/cat', '/proc/net/route')).stdout.trim().split('\n')).toHaveLength(1);
-      expect((await run('exec', name, '/bin/cat', '/proc/1/status')).stdout).toMatch(/CapEff:\s+0{16}/);
-      expect((await run('exec', name, '/bin/ls', '/var/run/docker.sock')).exitCode).not.toBe(0);
+      // Each refusal must have the expected reason: a missing program also exits with an error.
+      const [tmpfs] = Object.keys(info.HostConfig.Tmpfs);
+      expect(await run('exec', name, '/bin/touch', `${tmpfs}/probe`)).toMatchObject({ exitCode: 0 });
+      for (const path of ['/probe', '/workspace/probe', '/cloudpilot/providers/probe']) {
+        expect((await run('exec', name, '/bin/touch', path)).stderr, path).toContain('Read-only file system');
+      }
+      const routes = (await run('exec', name, '/bin/cat', '/proc/net/route')).stdout.trim().split('\n');
+      expect(routes).toEqual([expect.stringMatching(/^Iface\s+Destination/)]);
+      expect((await run('exec', name, '/bin/ls', '/var/run/docker.sock')).stderr).toContain('No such file or directory');
     });
-    try {
-      expect(await plan(current)).toMatchObject({ status: 'succeeded' });
-    } finally {
-      probes.length = 0;
-    }
+    const result = await plan(current);
+    probes.length = 0;
+    if (probeErrors.length > 0) throw probeErrors[0];
+    expect(result, JSON.stringify(result.logs)).toMatchObject({ status: 'succeeded' });
     expect(container).not.toBe('');
     expect((await run('ps', '-aq', '--filter', `name=${container}`)).stdout.trim()).toBe('');
     expect(existsSync('/tmp/cloudpilot-iac-run_live')).toBe(false);

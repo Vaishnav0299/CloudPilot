@@ -241,6 +241,51 @@ export class OpenBaoSecretStore implements SecretStore {
     }
   }
 
+  /**
+   * Signs with a key held by the transit engine; the private key cannot be read by anyone.
+   * Versions are explicit, because the caller names the key inside the text that is signed.
+   */
+  async readTransitKeys(keyName: string): Promise<{ latest: number; publicKeys: Record<string, string> }> {
+    const response = await this.authedRequest(this.transitUrl('keys', keyName), { method: 'GET' });
+    const body = (response.ok ? await response.json() : null) as {
+      data?: { latest_version?: number; keys?: Record<string, { public_key?: string }> };
+    } | null;
+    const latest = body?.data?.latest_version;
+    const publicKeys = Object.fromEntries(
+      Object.entries(body?.data?.keys ?? {}).flatMap(([v, k]) => (k.public_key ? [[v, k.public_key]] : [])),
+    );
+    if (!latest || !publicKeys[latest]) throw this.transitError(response.status);
+    return { latest, publicKeys };
+  }
+
+  async signWithTransit(keyName: string, version: number, input: string): Promise<Buffer> {
+    const response = await this.authedRequest(`${this.transitUrl('sign', keyName)}/sha2-256`, {
+      method: 'POST',
+      body: JSON.stringify({
+        input: Buffer.from(input, 'utf8').toString('base64'),
+        key_version: version,
+        signature_algorithm: 'pkcs1v15',
+      }),
+    });
+    const body = (response.ok ? await response.json() : null) as { data?: { signature?: string } } | null;
+    const match = /^[a-z]+:v(\d+):([A-Za-z0-9+/=]+)$/.exec(body?.data?.signature ?? '');
+    if (!match || Number(match[1]) !== version) throw this.transitError(response.status);
+    return Buffer.from(match[2]!, 'base64');
+  }
+
+  private transitUrl(operation: 'keys' | 'sign', keyName: string): string {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(keyName)) throw new Error('Invalid transit key name');
+    return `${this.address}/v1/transit/${operation}/${keyName}`;
+  }
+
+  private transitError(status: number): AppError {
+    return new AppError({
+      code: status === 403 ? 'SECRET_PERMISSION_DENIED' : 'SECRET_STORE_ERROR',
+      statusCode: status === 403 ? 403 : 502,
+      message: `OpenBao could not use the workload identity key (HTTP ${status})`,
+    });
+  }
+
   async healthCheck(): Promise<SecretStoreHealth> {
     try {
       const response = await this.rawRequest(`${this.address}/v1/sys/health?standbyok=true`, {

@@ -3,7 +3,7 @@ export const WORKSPACE_ROLES = ['owner', 'admin', 'operator', 'viewer'] as const
 export type WorkspaceRole = (typeof WORKSPACE_ROLES)[number];
 
 export const PERMISSIONS = [
-  'iac:read', 'iac:plan', 'iac:manage', 'iac:approve',
+  'iac:read', 'iac:plan', 'iac:manage', 'iac:approve', 'iac:purge', 'iac:retention',
   'security:read', 'security:assess', 'security:review', 'security:manage',
   'monitor:read', 'monitor:refresh', 'monitor:manage',
   'cost:read', 'invoice:read', 'billing:manage', 'budget:manage', 'notification:manage',
@@ -29,7 +29,7 @@ export type Permission = (typeof PERMISSIONS)[number];
 export const ROLE_PERMISSIONS: Record<WorkspaceRole, ReadonlySet<Permission>> = {
   owner: new Set<Permission>(PERMISSIONS),
   admin: new Set<Permission>([
-    'iac:read', 'iac:plan', 'iac:manage', 'iac:approve',
+    'iac:read', 'iac:plan', 'iac:manage', 'iac:approve', 'iac:purge',
     'security:read', 'security:assess', 'security:review', 'security:manage',
     'monitor:read', 'monitor:refresh', 'monitor:manage',
     'cost:read', 'invoice:read', 'billing:manage', 'budget:manage', 'notification:manage', 'optimization:review',

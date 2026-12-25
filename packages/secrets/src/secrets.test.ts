@@ -164,6 +164,37 @@ describe('secret reference and secret store', () => {
     });
   });
 
+  it('signs with a transit key by version and never repeats the input when it fails', async () => {
+    const replies: Response[] = [];
+    const calls: Array<{ url: string; body: string }> = [];
+    const store = new OpenBaoSecretStore({
+      address: 'http://127.0.0.1:8200',
+      token: 'scoped',
+      securityMode: 'dev',
+      fetchFn: (async (url, init) => {
+        calls.push({ url: String(url), body: String(init?.body) });
+        return replies.shift()!;
+      }) as typeof fetch,
+    });
+    const signature = (value: string) => Response.json({ data: { signature: value } });
+    replies.push(signature('vault:v2:c2ln'));
+    expect((await store.signWithTransit('plan-key', 2, 'token-input')).toString()).toBe('sig');
+    expect(calls[0]!.url).toBe('http://127.0.0.1:8200/v1/transit/sign/plan-key/sha2-256');
+    expect(JSON.parse(calls[0]!.body)).toEqual({
+      input: Buffer.from('token-input').toString('base64'),
+      key_version: 2,
+      signature_algorithm: 'pkcs1v15',
+    });
+    // Another version than requested, a malformed answer, and a refusal.
+    for (const reply of [signature('vault:v1:c2ln'), signature('nonsense'), new Response('token-input', { status: 403 })]) {
+      replies.push(reply);
+      const error = await store.signWithTransit('plan-key', 2, 'token-input').catch((e) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(String(error)).not.toContain('token-input');
+    }
+    await expect(store.signWithTransit('../sys/seal', 1, 'x')).rejects.toThrow('Invalid transit key name');
+  });
+
   it('refuses switched service roles and incomplete seal information', async () => {
     const store = new OpenBaoSecretStore({
       address: 'https://127.0.0.1:8202',

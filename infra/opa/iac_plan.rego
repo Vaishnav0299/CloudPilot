@@ -25,12 +25,31 @@ violations contains v if {
   }
 }
 
+failed(change, rule) if {
+  some f in change.findings
+  f.rule == rule
+  f.outcome == "fail"
+}
+
+mentions(change, pattern) if {
+  regex.match(pattern, concat(" ", [change.address, change.type, object.get(change, "reason", "")]))
+}
+
+public_exposure(change) if {
+  mentions(change, "(?i)(public_access|public_ingress|0\\.0\\.0\\.0/0|world_readable|unrestricted)")
+}
+
+public_exposure(change) if failed(change, "public_exposure")
+
+unencrypted(change) if mentions(change, "(?i)(unencrypted|encryption_disabled|no_encryption|plaintext_storage)")
+
+unencrypted(change) if failed(change, "encryption")
+
 # IAC-POL-002: Public network or storage exposure is blocked.
 violations contains v if {
   some change in input.summary.resourceChanges
   change.action != "delete"
-  text := concat(" ", [change.address, change.type, object.get(change, "reason", "")])
-  regex.match("(?i)(public_access|public_ingress|0\\.0\\.0\\.0/0|world_readable|unrestricted)", text)
+  public_exposure(change)
   v := {
     "ruleId": "IAC-POL-002",
     "title": "Public network or storage exposure detected",
@@ -45,8 +64,7 @@ violations contains v if {
 violations contains v if {
   some change in input.summary.resourceChanges
   change.action != "delete"
-  text := concat(" ", [change.address, change.type, object.get(change, "reason", "")])
-  regex.match("(?i)(unencrypted|encryption_disabled|no_encryption|plaintext_storage)", text)
+  unencrypted(change)
   v := {
     "ruleId": "IAC-POL-003",
     "title": "Encryption requirement violated",
@@ -105,6 +123,46 @@ violations contains v if {
     "blocking": false,
     "address": change.address,
     "reason": "Production updates must document a change reason",
+  }
+}
+
+# Everything except an explicit simulator plan must show an evaluated configuration.
+is_simulated if input.simulated == true
+
+evaluated(change) if {
+  is_array(change.findings)
+  every f in change.findings {
+    f.outcome == "fail"
+  }
+}
+
+# IAC-POL-007: What the plan does not show, or nobody has taught us to read, is not assumed safe.
+violations contains v if {
+  not is_simulated
+  some change in input.summary.resourceChanges
+  change.action in {"create", "update"}
+  not evaluated(change)
+  v := {
+    "ruleId": "IAC-POL-007",
+    "title": "Resource configuration could not be evaluated",
+    "severity": "high",
+    "blocking": true,
+    "address": change.address,
+    "reason": "The planned configuration is missing, not supported, or only known after apply",
+  }
+}
+
+# IAC-POL-008: Settings that weaken access control or protection against data loss.
+violations contains v if {
+  some change in input.summary.resourceChanges
+  failed(change, "restricted_setting")
+  v := {
+    "ruleId": "IAC-POL-008",
+    "title": "Restricted resource setting",
+    "severity": "high",
+    "blocking": true,
+    "address": change.address,
+    "reason": "Resource configuration uses a restricted setting",
   }
 }
 

@@ -13,6 +13,7 @@ import {
   iacStacks,
   lt,
   managementTransaction,
+  readIacSourceArchive,
   recordIacAudit,
   recordIacDrift,
   recordIacPolicyEvaluation,
@@ -290,6 +291,14 @@ export async function executeIacPlan(
       return undefined;
     }
 
+    const archive = run.sourceId ? await readIacSourceArchive(tx, run, run.sourceId) : null;
+    if (run.sourceId && !archive) {
+      await failRun(tx, run, 'SOURCE_MISSING', 'The source version recorded for this run is unavailable');
+      return undefined;
+    }
+    // The digest comes from the run, so the executor checks the archive against what was requested.
+    const source = archive && { archive, sha256: run.sourceSha256 ?? '' };
+
     const now = new Date();
     await tx
       .update(iacPlanRuns)
@@ -302,12 +311,12 @@ export async function executeIacPlan(
       })
       .where(iacRunKey(run.workspaceId, run.id));
 
-    return { run, stack, account, executor, currentState, stateStore: options.stateStore };
+    return { run, stack, account, executor, currentState, source, stateStore: options.stateStore };
   });
 
   if (!claimed) return;
 
-  const { run, stack, account, executor, currentState, stateStore } = claimed;
+  const { run, stack, account, executor, currentState, source, stateStore } = claimed;
   const controller = new AbortController();
   let timedOut = false;
 
@@ -354,6 +363,7 @@ export async function executeIacPlan(
       credentialRef: account.secretRef,
       variables: run.variables,
       currentState,
+      source,
       signal: controller.signal,
     });
   } catch (error) {
@@ -458,6 +468,7 @@ export async function executeIacPlan(
       const policy = evaluateIacPolicy({
         environment: stack.environment,
         summary: result.summary,
+        simulated: executor.simulated,
       });
       await recordIacPolicyEvaluation(tx, {
         workspaceId: run.workspaceId,

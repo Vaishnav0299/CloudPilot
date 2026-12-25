@@ -287,6 +287,7 @@ export class PostgresEncryptedStateBackend {
         lineage: input.lineage,
         schemaVersion,
         checksumSha256: sealed.plaintextSha256,
+        purgedAt: null,
         updatedAt: new Date(),
       })
       .where(metadataKey(scope));
@@ -338,6 +339,9 @@ export class PostgresEncryptedStateBackend {
       .where(versionKey(scope))
       .orderBy(desc(iacStateVersions.serial))
       .limit(1);
+    if (meta.purgedAt && !row) {
+      throw new IacStateError('STATE_MISSING', 'State was purged; import the current state before planning');
+    }
     if (meta.serial === 0 && !row) return null;
     if (!row || row.serial !== meta.serial) {
       throw new IacStateError('STATE_MISSING', 'Recorded state version is not in the store');
@@ -569,6 +573,8 @@ export class PostgresEncryptedStateBackend {
         .set(sealed)
         .where(eq(iacStateVersions.id, row.id))
         .returning();
+      // Backups still hold the version under the old key.
+      await tx.update(iacStateKeys).set({ lastReferencedAt: new Date() }).where(eq(iacStateKeys.keyId, row.keyId));
 
       await recordIacAudit(tx, {
         workspaceId: scope.workspaceId,

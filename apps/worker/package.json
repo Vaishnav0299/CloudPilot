@@ -10,6 +10,8 @@
     "lint": "eslint -c ../../eslint.config.mjs . --max-warnings 0",
     "security:report": "tsx src/security-report.ts",
     "iac": "tsx src/iac.ts",
+    "iac:identity-documents": "tsx src/iac-identity-documents.ts",
+    "iac:key-usage": "tsx src/iac-key-usage.ts",
     "iac:import-state": "tsx src/iac-state-import.ts",
     "security": "tsx src/security.ts",
     "monitoring": "tsx src/monitoring.ts",

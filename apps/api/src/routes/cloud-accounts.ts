@@ -1,4 +1,6 @@
-import { accountCredentialRefs, iacStateMetadata, iacStateVersions, resourceLocks } from '@cloudpilot/db';
+import {
+  accountCredentialRefs, cancelIacStatePurges, iacPlanRuns, iacStateVersions, managementTransaction, resourceLocks,
+} from '@cloudpilot/db';
 import { managementRef } from '@cloudpilot/secrets';
 import { createHash, randomUUID } from 'node:crypto';
 import { and, count, desc, eq, inArray, isNull, cloudAccounts, cloudResources, syncRuns } from '@cloudpilot/db';
@@ -504,6 +506,10 @@ export function createCloudAccountsRouter(deps: AppDeps): Hono<AppEnv> {
         });
       }
 
+      if (account.detachedAt) {
+        throw new AppError({ code: 'CONFLICT', statusCode: 409, message: 'Reconnect this account first.' });
+      }
+
       const adapter = deps.registry.get(account.providerId);
       await ensureSecureSecretsForProvider(deps.secretStore, adapter);
       assertAccountSecretRef(account);
@@ -654,6 +660,7 @@ export function createCloudAccountsRouter(deps: AppDeps): Hono<AppEnv> {
             capabilities: validated.capabilities,
             metadata: sanitizeMetadata(validated.metadata),
             credentialVersion: nextCredentialVersion,
+            detachedAt: null,
             scopeStatuses: extractScopeStatuses(validated.metadata, locked.scopeStatuses ?? []),
             lastErrorCode: null,
             lastErrorMessage: null,
@@ -676,6 +683,7 @@ export function createCloudAccountsRouter(deps: AppDeps): Hono<AppEnv> {
           })
           .returning();
 
+        await cancelIacStatePurges(tx, ws.workspaceId, accountId, authUser.id, ws.role, now);
         await deps.secretStore.putSecret(account.secretRef, adapter.credentialSchema.parse(input.credentials));
         return { updated: updatedAcc, run: createdRun };
       });
@@ -764,6 +772,7 @@ export function createCloudAccountsRouter(deps: AppDeps): Hono<AppEnv> {
               eq(cloudAccounts.credentialVersion, account.credentialVersion),
             )).for('update');
             if (!locked) throw new AppError({ code: 'CONFLICT', statusCode: 409, message: 'Account changed before sync' });
+            if (locked.detachedAt) throw new AppError({ code: 'CONFLICT', statusCode: 409, message: 'Reconnect this account first.' });
             const [busy] = await tx.select().from(syncRuns).where(and(
               eq(syncRuns.cloudAccountId, accountId),
               inArray(syncRuns.status, ['queued', 'running']),
@@ -854,39 +863,62 @@ export function createCloudAccountsRouter(deps: AppDeps): Hono<AppEnv> {
 
       await ensureSecureSecretsForProvider(deps.secretStore, deps.registry.get(account.providerId));
       assertAccountSecretRef(account);
-      await deps.db.transaction(async (tx) => {
-        await tx.select({ id: cloudAccounts.id }).from(cloudAccounts)
-          .where(and(eq(cloudAccounts.id, accountId), eq(cloudAccounts.workspaceId, ws.workspaceId))).for('update');
+      const changed = () =>
+        new AppError({ code: 'CONFLICT', statusCode: 409, message: 'Account changed during disconnect' });
+      const conflict = (message: string) => new AppError({ code: 'CONFLICT', statusCode: 409, message });
+      // Holds the workspace, so no plan, state write, or purge can start while this decides.
+      const detached = await managementTransaction(deps.db, ws.workspaceId, async (tx) => {
+        const owner = and(
+          eq(cloudAccounts.id, accountId), eq(cloudAccounts.workspaceId, ws.workspaceId),
+          eq(cloudAccounts.credentialVersion, account.credentialVersion),
+        );
+        const [current] = await tx.select().from(cloudAccounts).where(owner).for('update');
+        if (!current) throw changed();
         const [locked] = await tx.select().from(resourceLocks).where(and(
           eq(resourceLocks.workspaceId, ws.workspaceId), eq(resourceLocks.accountId, accountId)));
-        if (locked) throw new AppError({ code: 'CONFLICT', statusCode: 409, message: 'Resolve the pending operation before disconnecting.' });
-        // Deleting the account would also delete its stacks and their state history. State writers lock
-        // the metadata row first, so holding it here means none can slip in after this check.
-        await tx.select({ id: iacStateMetadata.stackId }).from(iacStateMetadata).where(and(
-          eq(iacStateMetadata.workspaceId, ws.workspaceId), eq(iacStateMetadata.accountId, accountId))).for('update');
+        if (locked) throw conflict('Resolve the pending operation before disconnecting.');
+        const [plan] = await tx.select({ id: iacPlanRuns.id }).from(iacPlanRuns).where(and(
+          eq(iacPlanRuns.workspaceId, ws.workspaceId), eq(iacPlanRuns.accountId, accountId),
+          inArray(iacPlanRuns.state, ['queued', 'running']))).limit(1);
+        if (plan) throw conflict('Cancel the active IaC plan before disconnecting.');
         const [state] = await tx.select({ id: iacStateVersions.id }).from(iacStateVersions).where(and(
           eq(iacStateVersions.workspaceId, ws.workspaceId), eq(iacStateVersions.accountId, accountId))).limit(1);
-        if (state) throw new AppError({ code: 'CONFLICT', statusCode: 409, message: 'This account has IaC state history, which disconnecting would delete.' });
+        if (state && current.detachedAt) {
+          throw conflict('This account is already disconnected. Purge its saved IaC state before removing it.');
+        }
+        const now = new Date();
         const [access] = await tx.select().from(accountCredentialRefs).where(and(
           eq(accountCredentialRefs.workspaceId, ws.workspaceId), eq(accountCredentialRefs.accountId, accountId)));
         if (access?.secretRef) {
           const readiness = await deps.secretStore.getRealProviderReadiness();
           if (!readiness.ready) throw new AppError({ code: 'SECURE_SECRETS_REQUIRED', statusCode: 503, message: 'Restore hardened OpenBao before disconnecting.' });
-          await deps.secretStore.deleteSecret(managementRef(ws.workspaceId, accountId));
         }
-        const [removed] = await tx.delete(cloudAccounts).where(and(
-          eq(cloudAccounts.id, accountId), eq(cloudAccounts.workspaceId, ws.workspaceId),
-          eq(cloudAccounts.credentialVersion, account.credentialVersion),
-        )).returning({ id: cloudAccounts.id });
-        if (!removed) throw new AppError({ code: 'CONFLICT', statusCode: 409, message: 'Account changed during disconnect' });
+        if (state) {
+          // Deleting the account would delete its state history, so it is kept without credentials.
+          await tx.update(syncRuns).set({
+            status: 'failed', errorCode: 'ACCOUNT_DISCONNECTED', errorMessage: 'The account was disconnected', finishedAt: now,
+          }).where(and(eq(syncRuns.cloudAccountId, accountId), inArray(syncRuns.status, ['queued', 'running'])));
+          await tx.update(accountCredentialRefs).set({ secretRef: null, enabled: false, expiresAt: now }).where(and(
+            eq(accountCredentialRefs.workspaceId, ws.workspaceId), eq(accountCredentialRefs.accountId, accountId)));
+          await tx.update(cloudAccounts).set({
+            status: 'disconnected', detachedAt: now, updatedAt: now,
+            // Work that still holds the old version can no longer record results.
+            credentialVersion: account.credentialVersion + 1,
+          }).where(owner);
+        } else {
+          await tx.delete(cloudAccounts).where(owner);
+        }
+        // Last, so that a failure here undoes everything above and the request can be repeated.
+        if (access?.secretRef) await deps.secretStore.deleteSecret(managementRef(ws.workspaceId, accountId));
         await deps.secretStore.deleteSecret(account.secretRef);
+        return Boolean(state);
       });
 
       await recordAuditLog(deps.db, {
         workspaceId: ws.workspaceId,
         actorUserId: authUser.id,
         actorRole: ws.role,
-        action: 'cloud_account.disconnected',
+        action: detached ? 'cloud_account.detached' : 'cloud_account.disconnected',
         targetType: 'cloud_account',
         targetId: accountId,
         outcome: 'success',
@@ -896,10 +928,11 @@ export function createCloudAccountsRouter(deps: AppDeps): Hono<AppEnv> {
           providerId: account.providerId,
           displayName: account.displayName,
           externalAccountId: account.externalAccountId,
+          stateRetained: detached,
         },
       });
 
-      return c.json({ deleted: true });
+      return c.json({ deleted: !detached, stateRetained: detached });
     },
   );
 

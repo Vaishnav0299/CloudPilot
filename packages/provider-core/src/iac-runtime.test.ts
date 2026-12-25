@@ -475,7 +475,7 @@ describe('Phase 7.2 drift detection and policy-as-code', () => {
       { address: 'null_resource.hook', type: 'null_resource', provider: 'mock', action: 'create' },
     ]);
 
-    const res = evaluateIacPolicy({ environment: 'production', summary });
+    const res = evaluateIacPolicy({ environment: 'production', summary, simulated: true });
     expect(res.passed).toBe(false);
     expect(res.blockingCount).toBe(4);
     expect(res.skippedRules).toContain('IAC-POL-005:no_reliable_cost_data');
@@ -504,7 +504,7 @@ describe('Phase 7.2 drift detection and policy-as-code', () => {
       ...base,
       resourceChanges: base.resourceChanges.map((c) => ({ ...c, reason })),
     };
-    const res = evaluateIacPolicy({ environment: 'production', summary });
+    const res = evaluateIacPolicy({ environment: 'production', summary, simulated: true });
     expect(res.violations.some((v) => v.ruleId === 'IAC-POL-006')).toBe(warns);
     expect(res.passed).toBe(true);
   });

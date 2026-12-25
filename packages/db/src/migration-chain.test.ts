@@ -30,7 +30,8 @@ describe.runIf(serverUrl)('migration chain on a real PostgreSQL server', () => {
   afterAll(async () => {
     for (const { name, pool } of open) {
       await pool.end();
-      await admin.query(`drop database ${name} with (force)`);
+      // No FORCE: it would kill sessions that are still closing. PostgreSQL waits for them.
+      await admin.query(`drop database ${name}`);
     }
     await admin.end();
     rmSync(temp, { recursive: true, force: true });
@@ -64,6 +65,7 @@ describe.runIf(serverUrl)('migration chain on a real PostgreSQL server', () => {
       union all select 'constraint ' || conrelid::regclass || ' ' || conname || ' ' || pg_get_constraintdef(oid)
         from pg_constraint where connamespace = 'public'::regnamespace
       union all select 'index ' || indexdef from pg_indexes where schemaname = 'public'
+      union all select 'trigger ' || pg_get_triggerdef(oid) from pg_trigger where not tgisinternal
       union all select 'rls ' || relname || ' ' || relrowsecurity from pg_class
         where relkind = 'r' and relnamespace = 'public'::regnamespace
       order by 1`);
@@ -126,7 +128,8 @@ describe.runIf(serverUrl)('migration chain on a real PostgreSQL server', () => {
     await migrate(upgraded.db, { migrationsFolder: migrations });
 
     expect(await applied(upgraded.pool)).toBe(latest + 1);
-    expect(await contents(upgraded.pool)).toEqual(before);
+    // Added columns are allowed; every value from before must still be there.
+    expect(await contents(upgraded.pool)).toMatchObject(before);
     expect(await schemaOf(upgraded.pool)).toEqual(await schemaOf(fresh.pool));
   }, 60_000);
 

@@ -14,10 +14,14 @@ import {
   type IacPlanContext,
   type IacPlanResult,
 } from './iac.js';
+import { IacCredentialError } from './iac-identity.js';
+import { configurationAddress, configuredAttributes, inspectPlannedResource } from './iac-inspect.js';
+import { IacSourceError, IacSourceWorkspace, dynamicBlockNames } from './iac-source.js';
 import {
   buildIsolatedPlanSpec,
   type PlanOnlyContainerRunner,
   type RunnerExecutionRequest,
+  type RunnerExecutionResponse,
   type RunnerStage,
 } from './iac-runner.js';
 
@@ -43,10 +47,14 @@ const ACTIONS: Record<string, IacChangeAction[]> = {
 };
 
 /**
- * Reduces `show -json` output to addresses, types, and actions; resource values are never copied.
+ * Reduces `show -json` output to addresses, types, actions, and inspection findings; resource values
+ * are never copied.
  * Anything not understood is an error, because a dropped entry could hide a destructive change.
  */
-export function parsePlanJson(raw: string): IacResourceChange[] {
+export function parsePlanJson(
+  raw: string,
+  dynamicBlocks: ReadonlySet<string> | null = null,
+): IacResourceChange[] {
   const invalid = (what: string) => new IacPlanParseError('PLAN_UNPARSABLE', `Plan output has ${what}`);
   let plan: Record<string, unknown> | null = null;
   try {
@@ -61,8 +69,9 @@ export function parsePlanJson(raw: string): IacResourceChange[] {
   const entries = plan.resource_changes ?? [];
   if (!Array.isArray(entries)) throw invalid('no resource list');
 
+  const configured = configuredAttributes(plan.configuration);
   const changes = entries.flatMap((entry): IacResourceChange[] => {
-    const { address, type, provider_name: provider, action_reason: reason, change } = entry ?? {};
+    const { address, type, mode, provider_name: provider, action_reason: reason, change } = entry ?? {};
     const actions = Array.isArray(change?.actions) ? ACTIONS[change.actions.join(',')] : undefined;
     if (!actions) throw invalid('an unsupported resource action');
     if (
@@ -72,12 +81,24 @@ export function parsePlanJson(raw: string): IacResourceChange[] {
     ) {
       throw invalid('an invalid resource entry');
     }
+    const findings =
+      mode === 'data'
+        ? null
+        : inspectPlannedResource({
+            type,
+            after: change.after ?? null,
+            afterUnknown: change.after_unknown ?? {},
+            configured: configured.get(configurationAddress(address)) ?? null,
+            dynamicBlocks,
+          });
     return actions.map((action) => ({
       address,
       type,
       provider: provider.split('/').slice(-2).join('/').slice(0, 64),
       action,
       ...(typeof reason === 'string' ? { reason: reason.slice(0, 160) } : {}),
+      // Left out when the type is not understood, so that policy blocks it.
+      ...((action === 'create' || action === 'update') && findings ? { findings } : {}),
     }));
   });
   if (changes.length > IAC_MAX_RESOURCE_CHANGES) {
@@ -101,6 +122,8 @@ export interface ContainerIacExecutorOptions {
   engine: IacEngine;
   runner: PlanOnlyContainerRunner;
   verifiedImages: Partial<Record<IacEngine, Record<string, string>>>;
+  /** Prepares the folder that the runner mounts read-only. */
+  workspace?: IacSourceWorkspace;
   /** Hosts this provider needs. Without any, the container has no network at all. */
   egressHosts?: Partial<Record<IacPlanContext['providerId'], string[]>>;
   /** Resolves short-lived credentials for this run only. */
@@ -109,15 +132,18 @@ export interface ContainerIacExecutorOptions {
 }
 
 /**
- * Real plan-only executor. Not registered in the worker: nothing delivers a stack's source code to
- * the read-only workspace mount yet, and containerized execution still needs live verification.
+ * Real plan-only executor. Not registered in the worker: containerized execution still needs live
+ * verification first.
  */
 export class ContainerIacExecutor implements IacExecutor {
   readonly simulated = false;
   readonly engine: IacEngine;
 
+  private readonly workspace: IacSourceWorkspace;
+
   constructor(private readonly options: ContainerIacExecutorOptions) {
     this.engine = options.engine;
+    this.workspace = options.workspace ?? new IacSourceWorkspace();
   }
 
   capabilities(): IacCapabilities {
@@ -157,13 +183,33 @@ export class ContainerIacExecutor implements IacExecutor {
         ...Object.entries(ctx.variables).map(([k, v]) => `-var=${k}=${v}`),
       ],
     });
-    const credentials = await this.options.resolveCredentials?.(ctx);
-    const res = await this.options.runner.execute({
-      spec,
-      signal: ctx.signal,
-      state: ctx.currentState?.content ?? null,
-      ...(credentials ? { credentials } : {}),
-    });
+    let credentials: RunnerExecutionRequest['credentials'];
+    let dynamicBlocks: ReadonlySet<string> | null;
+    let res: RunnerExecutionResponse;
+    try {
+      if (!ctx.source) throw new IacSourceError('SOURCE_MISSING', 'Upload the source code of this stack first');
+      dynamicBlocks = dynamicBlockNames(await this.workspace.create(ctx.runId, ctx.source, ctx.workingDir));
+      log('info', 'validate', `Verified source ${ctx.source.sha256}`);
+      // Last, so that credentials are not issued for a run that cannot start.
+      credentials = await this.options.resolveCredentials?.(ctx);
+      res = await this.options.runner.execute({
+        spec,
+        signal: ctx.signal,
+        state: ctx.currentState?.content ?? null,
+        ...(credentials ? { credentials } : {}),
+      });
+    } catch (error) {
+      if (!(error instanceof IacSourceError || error instanceof IacCredentialError)) throw error;
+      log('error', 'validate', error.message);
+      return {
+        status: 'failed',
+        errorCode: error.code,
+        logs: sanitizeIacLogs(logs),
+        durationMs: Date.now() - started,
+      };
+    } finally {
+      await this.workspace.remove(ctx.runId);
+    }
     const secrets = Object.values(credentials?.env ?? {});
     const finish = (result: Omit<IacPlanResult, 'logs' | 'durationMs'>): IacPlanResult => ({
       ...result,
@@ -188,7 +234,7 @@ export class ContainerIacExecutor implements IacExecutor {
       log('warn', 'plan', 'No saved state: resources that already exist are shown as new until state is imported');
     }
     try {
-      const summary = summarizePlanChanges(parsePlanJson(res.planJson));
+      const summary = summarizePlanChanges(parsePlanJson(res.planJson, dynamicBlocks));
       log(
         'info',
         'parse',

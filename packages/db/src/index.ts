@@ -21,3 +21,5 @@ export * from './telemetry.js';
 export * from './security.js';
 export * from './iac.js';
 export * from './iac-state-store.js';
+export * from './iac-sources.js';
+export * from './iac-retirement.js';

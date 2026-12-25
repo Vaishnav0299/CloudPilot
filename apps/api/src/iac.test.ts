@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   PostgresEncryptedStateBackend,
   auditLogs,
@@ -13,7 +13,8 @@ import {
   type Database,
 } from '@cloudpilot/db';
 import { createTestDatabase } from '@cloudpilot/db/testing';
-import { ProviderRegistry } from '@cloudpilot/provider-core';
+import { ProviderRegistry, sourceDigest } from '@cloudpilot/provider-core';
+import { packTar } from '@cloudpilot/provider-core/testing';
 import { MockCloudProvider } from '@cloudpilot/providers-mock';
 import { InMemorySecretStore } from '@cloudpilot/secrets';
 import { createApp } from './app.js';
@@ -120,43 +121,160 @@ describe('IaC API boundaries, RBAC, and tenant isolation', () => {
     await close();
   });
 
-  it('refuses to disconnect an account that has saved state, and keeps its credentials', async () => {
+  /** A workspace of its own with one connected account and one stack. */
+  async function ownWorkspace() {
     const created = await req('workspaces', 'POST', { name: 'Retention', slug: `ret-${randomUUID().slice(0, 6)}` });
     const own = ((await created.json()) as { id: string }).id;
-    const connect = async () => {
-      const res = await req(`workspaces/${own}/cloud-accounts`, 'POST', {
-        providerId: 'mock',
-        displayName: 'Retention',
-        credentials: { environment: 'sandbox', scenario: 'healthy', apiToken: `iac-${randomUUID()}` },
-      });
-      expect(res.status).toBe(201);
-      const [row] = await db.select().from(cloudAccounts).where(eq(cloudAccounts.displayName, 'Retention'));
-      await db.update(cloudAccounts).set({ status: 'connected' }).where(eq(cloudAccounts.id, row!.id));
-      const stackRes = await req(`workspaces/${own}/iac/stacks`, 'POST', {
-        accountId: row!.id,
-        name: `retention-${row!.id.slice(0, 6)}`,
-        engine: 'opentofu',
-        engineVersion: '1.8.4',
-        workingDir: 'stacks/a',
-      });
-      expect(stackRes.status).toBe(201);
-      return { id: row!.id, stackId: ((await stackRes.json()) as { stack: { id: string } }).stack.id };
+    const credentials = { environment: 'sandbox', scenario: 'healthy', apiToken: `iac-${randomUUID()}` };
+    const res = await req(`workspaces/${own}/cloud-accounts`, 'POST', { providerId: 'mock', displayName: 'Prod', credentials });
+    expect(res.status).toBe(201);
+    const read = async () => (await db.select().from(cloudAccounts).where(eq(cloudAccounts.workspaceId, own)))[0];
+    const account = (await read())!;
+    await db.update(cloudAccounts).set({ status: 'connected' }).where(eq(cloudAccounts.id, account.id));
+    const stackRes = await req(`workspaces/${own}/iac/stacks`, 'POST', {
+      accountId: account.id,
+      name: 'network',
+      engine: 'opentofu',
+      engineVersion: '1.8.4',
+      workingDir: 'stacks/a',
+    });
+    expect(stackRes.status).toBe(201);
+    const stackId = ((await stackRes.json()) as { stack: { id: string } }).stack.id;
+    const url = `workspaces/${own}/cloud-accounts/${account.id}`;
+    return {
+      own, stackId, account, read, credentials, url,
+      iac: `workspaces/${own}/iac`,
+      scope: { workspaceId: own, accountId: account.id, stackId },
+      disconnect: () => req(url, 'DELETE'),
     };
-    const disconnect = (id: string) => req(`workspaces/${own}/cloud-accounts/${id}`, 'DELETE');
+  }
 
-    // A stack without saved state does not block it.
-    expect((await disconnect((await connect()).id)).status).toBe(200);
+  it('deletes a disconnected account that has no saved state', async () => {
+    const w = await ownWorkspace();
+    const plan = await req(`${w.iac}/stacks/${w.stackId}/plans`, 'POST', { variables: {} });
+    expect((await w.disconnect()).status).toBe(409);
+    const { run } = (await plan.json()) as { run: { id: string } };
+    expect((await req(`${w.iac}/runs/${run.id}/cancel`, 'POST')).status).toBe(200);
+    const res = await w.disconnect();
+    expect(await res.json()).toEqual({ deleted: true, stateRetained: false });
+    expect(await w.read()).toBeUndefined();
+  });
 
-    const account = await connect();
+  it('keeps saved state when an account is disconnected, and deletes it only through a purge', async () => {
+    const w = await ownWorkspace();
     const store = new PostgresEncryptedStateBackend(db, 'k1', { k1: randomBytes(32) });
-    const scope = { workspaceId: own, accountId: account.id, stackId: account.stackId };
-    await store.putVersion(scope, { plaintextState: '{}', lineage: 'l', serial: 1 });
-    const res = await disconnect(account.id);
-    expect(res.status).toBe(409);
-    expect(await res.text()).toContain('IaC state history');
-    expect(await store.listVersions(scope)).toHaveLength(1);
-    const [kept] = await db.select().from(cloudAccounts).where(eq(cloudAccounts.id, account.id));
-    expect(await secretStore.getSecret(kept!.secretRef)).toBeTruthy();
+    await store.putVersion(w.scope, { plaintextState: '{}', lineage: 'l', serial: 1 });
+    const purge = `${w.iac}/stacks/${w.stackId}/state/purge`;
+    const body = { confirmation: 'Prod/network', reason: 'Project was closed' };
+    // Still connected.
+    expect((await req(purge, 'POST', body)).status).toBe(409);
+
+    // If the vault fails, nothing has changed and the account can be disconnected later.
+    const failing = vi.spyOn(secretStore, 'deleteSecret').mockRejectedValueOnce(new Error('vault down'));
+    expect((await w.disconnect()).status).toBe(500);
+    failing.mockRestore();
+    expect(await w.read()).toMatchObject({ detachedAt: null, credentialVersion: w.account.credentialVersion });
+
+    expect(await (await w.disconnect()).json()).toEqual({ deleted: false, stateRetained: true });
+    const detached = (await w.read())!;
+    expect(detached).toMatchObject({ status: 'disconnected', credentialVersion: w.account.credentialVersion + 1 });
+    expect(detached.detachedAt).toBeInstanceOf(Date);
+    await expect(secretStore.getSecret(detached.secretRef)).rejects.toThrow();
+    expect(await store.listVersions(w.scope)).toHaveLength(1);
+    // Nothing works on the account until it is connected again.
+    for (const path of [`${w.url}/validate`, `${w.iac}/stacks/${w.stackId}/plans`]) {
+      expect((await req(path, 'POST', { variables: {} })).status, path).toBe(409);
+    }
+    const sync = await app.request(`/api/${w.url}/sync`, {
+      method: 'POST',
+      headers: { Cookie: ownerCookie, 'Idempotency-Key': randomUUID() },
+    });
+    expect(sync.status).toBe(409);
+    expect((await w.disconnect()).status).toBe(409);
+
+    const asked = await req(purge, 'POST', body);
+    expect(asked.status).toBe(202);
+    const { retirement } = (await asked.json()) as { retirement: { id: string } };
+    const decision = `${w.iac}/retirements/${retirement.id}/decision`;
+    expect((await req(decision, 'POST', { decision: 'approved', reason: 'Self' })).status).toBe(403);
+
+    // Connecting again keeps the state, ends the purge, and allows plans.
+    const back = await req(`${w.url}/reconnect`, 'POST', { credentials: w.credentials });
+    expect(back.status).toBeLessThan(300);
+    expect(await w.read()).toMatchObject({ detachedAt: null });
+    expect(await store.listVersions(w.scope)).toHaveLength(1);
+    const listed = (await (await req(`${w.iac}/retirements`, 'GET')).json()) as { items: Array<{ status: string }> };
+    expect(listed.items.map((i) => i.status)).toEqual(['cancelled']);
+  });
+
+  it('lets only owners set retention, and only named admins purge', async () => {
+    const policy = { minRetentionDays: 7, backupRetentionDays: 30, legalHold: false };
+    const base = `workspaces/${ws}/iac`;
+    expect((await req(`${base}/retention`, 'PUT', policy, adminCookie)).status).toBe(403);
+    expect((await req(`${base}/retention`, 'PUT', { ...policy, legalHold: true })).status).toBe(400);
+    expect((await req(`${base}/retention`, 'PUT', policy)).status).toBe(200);
+    const read = (await (await req(`${base}/retention`, 'GET', undefined, viewerCookie)).json()) as { policy: object };
+    expect(read.policy).toMatchObject({ minRetentionDays: 7, purgeAdmins: [] });
+    const body = { confirmation: 'a/b', reason: 'Not allowed here' };
+    for (const cookie of [operatorCookie, viewerCookie, adminCookie]) {
+      expect((await req(`${base}/stacks/any/state/purge`, 'POST', body, cookie)).status).toBe(403);
+    }
+  });
+
+  it('accepts verified source uploads as new versions and pins one to each plan', async () => {
+    const w = await ownWorkspace();
+    const pack = (code: string, folder = 'stacks/a') =>
+      packTar([{ name: `${folder}/main.tf`, content: code }, { name: `${folder}/.terraform.lock.hcl` }]);
+    const upload = (archive: Buffer, { sha = sourceDigest(archive), cookie = ownerCookie, path = w.iac } = {}) =>
+      app.request(`/api/${path}/stacks/${w.stackId}/sources`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/gzip', 'X-Content-SHA256': sha },
+        body: new Uint8Array(archive),
+      });
+    const one = pack('# one');
+    const first = await upload(one);
+    expect(first.status).toBe(201);
+    const { source } = (await first.json()) as { source: { id: string } };
+    expect(source).toMatchObject({ version: 1, sha256: sourceDigest(one), fileCount: 2 });
+    expect(source).not.toHaveProperty('archive');
+    expect((await upload(one)).status).toBe(200);
+    expect((await upload(pack('# two'))).status).toBe(201);
+
+    expect((await upload(one, { sha: '0'.repeat(64) })).status).toBe(400);
+    expect((await upload(pack('x', 'stacks/b'))).status).toBe(400);
+    expect((await upload(packTar([{ name: '../main.tf' }]))).status).toBe(400);
+    expect((await upload(randomBytes(5 * 1024 * 1024 + 1))).status).toBe(413);
+    expect((await upload(one, { cookie: viewerCookie })).status).toBeGreaterThanOrEqual(403);
+    expect((await upload(one, { path: `workspaces/${ws}/iac` })).status).toBe(404);
+
+    const plan = async (body: object) => {
+      const res = await req(`${w.iac}/stacks/${w.stackId}/plans`, 'POST', { variables: {}, ...body });
+      const { run } = (await res.json()) as { run?: { id: string; sourceId: string; sourceSha256: string } };
+      if (run) await req(`${w.iac}/runs/${run.id}/cancel`, 'POST');
+      return { status: res.status, run };
+    };
+    expect((await plan({})).run).toMatchObject({ sourceSha256: sourceDigest(pack('# two')) });
+    expect((await plan({ sourceId: source.id })).run).toMatchObject({ sourceSha256: sourceDigest(one) });
+    expect((await plan({ sourceId: 'another-source' })).status).toBe(404);
+  });
+
+  it('stores plan identities by name only, and only for the connected cloud account', async () => {
+    const w = await ownWorkspace();
+    await db
+      .update(cloudAccounts)
+      .set({ providerId: 'aws', externalAccountId: '111122223333' })
+      .where(eq(cloudAccounts.id, w.account.id));
+    const url = `${w.iac}/accounts/${w.account.id}/identity`;
+    const identity = (id: string) => ({
+      providerId: 'aws', accountId: id, roleArn: `arn:aws:iam::${id}:role/cloudpilot-plan`, region: 'eu-west-1',
+    });
+    expect((await req(url, 'PUT', { ...identity('111122223333'), secretAccessKey: 'x' })).status).toBe(400);
+    expect((await req(url, 'PUT', identity('999988887777'))).status).toBe(409);
+    expect((await req(url, 'PUT', identity('111122223333'))).status).toBe(200);
+    expect(await (await req(url, 'GET')).json()).toEqual({ identity: identity('111122223333') });
+    const elsewhere = `workspaces/${ws}/iac/accounts/${w.account.id}/identity`;
+    expect((await req(elsewhere, 'PUT', identity('111122223333'))).status).toBe(404);
+    expect(await (await req(elsewhere, 'GET')).json()).toEqual({ identity: null });
   });
 
   async function seedEvaluation(runId: string, stackId: string, passed: boolean) {

@@ -185,7 +185,7 @@ export const api = {
     });
   },
 
-  disconnectCloudAccount(workspaceId: string, accountId: string): Promise<{ deleted: boolean }> {
+  disconnectCloudAccount(workspaceId: string, accountId: string): Promise<{ deleted: boolean; stateRetained: boolean }> {
     return apiRequest(`/api/workspaces/${workspaceId}/cloud-accounts/${accountId}`, {
       method: 'DELETE',
     });

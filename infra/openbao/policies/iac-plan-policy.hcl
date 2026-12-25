@@ -6,6 +6,15 @@ path "secret/data/iac-plan/*" {
   capabilities = ["read"]
 }
 
+# Workload identity tokens: the worker may ask for signatures, but can never read the private key.
+path "transit/sign/cloudpilot-iac-identity/sha2-256" {
+  capabilities = ["update"]
+}
+
+path "transit/keys/cloudpilot-iac-identity" {
+  capabilities = ["read"]
+}
+
 path "auth/token/lookup-self" {
   capabilities = ["read"]
 }
